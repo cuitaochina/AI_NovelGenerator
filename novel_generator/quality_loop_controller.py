@@ -493,6 +493,67 @@ def clean_modern_vocabulary(content: str) -> tuple[str, dict[str, int]]:
             replaced[old] = cnt
     return cleaned, replaced
 
+# FIX-H: intensifier over-repetition cap. The critic (wxhyj ch3/ch8) rejected
+# chapters at 4.0 because "死死" appeared 31x and "彻底" 18x, and the rewrite
+# loop RE-PRODUCED them every iteration despite the critic demanding dedup.
+# Unlike _MODERN_VOCAB_REPLACEMENTS (word-choice fix), this caps *frequency*:
+# keep the first N occurrences, rotate the excess through context-neutral
+# synonyms so no single intensifier dominates. Curated from real critic feedback.
+_INTENSIFIER_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "死死": ("紧紧", "牢牢", "死命", "用尽全身力气"),
+    "彻底": ("尽数", "完全", "通通", "一干二净"),
+    "极其": ("异常", "极为", "十分", "格外"),
+    "完全": ("尽数", "统统", "已然", "全然"),
+    "猛地": ("陡然", "骤然", "忽地", "霍然"),
+    "忽然": ("陡然", "蓦地", "冷不丁", "倏地"),
+    "死命": ("拼命", "狠命", "竭力", "倾尽全力"),
+    "牢牢": ("紧紧", "死死", "稳固", "扎实"),
+}
+
+
+def cap_intensifier_frequency(
+    content: str, max_per_3000: int = 2
+) -> tuple[str, dict[str, int]]:
+    """Cap the frequency of overused intensifiers by rotating excess
+    occurrences through synonyms. Returns (content, {word: capped_count}).
+
+    Threshold scales with chapter length: max_per_3000 occurrences per 3000 CJK
+    chars, minimum 2 (so short chapters keep some flavor). Only the EXCESS
+    occurrences beyond the cap are replaced; the first N stay untouched.
+    """
+    import re as _re
+
+    cn_chars = len(_re.findall(r"[一-鿿]", content))
+    if cn_chars < 500:
+        return content, {}
+
+    cap = max(max_per_3000, int(cn_chars / 3000 * max_per_3000))
+
+    cleaned = content
+    capped: dict[str, int] = {}
+    for word, synonyms in _INTENSIFIER_SYNONYMS.items():
+        positions = []
+        start = 0
+        while True:
+            pos = cleaned.find(word, start)
+            if pos == -1:
+                break
+            positions.append(pos)
+            start = pos + len(word)
+        if len(positions) <= cap:
+            continue
+        # Replace only the excess occurrences (keep the first `cap`).
+        # Walk in reverse so indices stay valid.
+        excess = positions[cap:]
+        n_syn = len(synonyms)
+        for i, pos in enumerate(reversed(excess)):
+            replacement = synonyms[i % n_syn]
+            cleaned = cleaned[:pos] + replacement + cleaned[pos + len(word):]
+        capped[word] = len(excess)
+
+    return cleaned, capped
+
+
 
 def _safe_bool(raw: Any, default: bool = False) -> bool:
     if isinstance(raw, bool):
@@ -1979,6 +2040,19 @@ class QualityLoopController:
                             chapter_num, iteration,
                             {w: c for w, c in sorted(_replaced.items(), key=lambda x: -x[1])[:6]},
                         )
+
+            # FIX-H: deterministic intensifier-frequency cap. The rewrite
+            # loop re-produces "死死"/"彻底" every iteration despite the critic
+            # demanding dedup (ch3: 死死x31 -> Reject 4.0 after 8 iterations).
+            # Cap here so the loop starts each iteration from de-cluttered text.
+            _cap_text, _capped = cap_intensifier_frequency(current_content)
+            if _capped:
+                current_content = _cap_text
+                logging.info(
+                    "quality_loop[Ch%s|Iter%s] intensifier_capped: %s",
+                    chapter_num, iteration,
+                    {w: c for w, c in sorted(_capped.items(), key=lambda x: -x[1])[:6]},
+                )
 
             safety_issues = persistent_feedback.get("_safety_issues") or []
             if safety_issues:
