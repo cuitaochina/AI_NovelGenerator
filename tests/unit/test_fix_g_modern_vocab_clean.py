@@ -38,9 +38,23 @@ def test_idempotent():
     assert replaced2 == {}, "second clean should find nothing"
     print("test_idempotent PASS")
 
+def test_critic_flagged_terms_cleaned():
+    # Terms the critic explicitly flagged in ch24 dialogue
+    text = "地质勘录记载了骨骼密度与光学特征，软组织有化学残留。"
+    detected = detect_modern_vocabulary(text)
+    assert "地质勘录" in detected
+    cleaned, replaced = clean_modern_vocabulary(text)
+    assert "地质" not in cleaned
+    assert "软组织" not in cleaned
+    assert "骨骼密度" not in cleaned
+    assert "光学特征" not in cleaned
+    print("test_critic_flagged_terms_cleaned PASS")
+
+
 if __name__ == "__main__":
     test_clean_removes_unambiguous_terms()
     test_clean_preserves_legitimate_system_word()
     test_detect_flags_new_compounds()
     test_idempotent()
+    test_critic_flagged_terms_cleaned()
     print("\nALL FIX-G TESTS PASS")

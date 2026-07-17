@@ -381,6 +381,8 @@ _MODERN_VOCAB_WORDS = (
     # FIX-G: sci/tech compounds that break classical immersion. Curated
     # from real chapter content (wxhyj ch9 critic loop stuck at 4.0-5.5).
     "物理现象", "信息屏障", "逻辑链", "排列密码",
+    "微观粗糙度", "化学残留", "光学特征", "骨骼密度",
+    "地质勘录", "空间轴", "时间轴", "附着机制", "频率递增",
 )
 
 # Single-char modern terms (higher false-positive risk, use as warning only)
@@ -443,6 +445,20 @@ _MODERN_VOCAB_REPLACEMENTS = {
     "耦合": "相缠",
     "解耦": "剥离",
     "冗余": "赘余",
+    # FIX-G-extend: terms the critic explicitly flagged across 24 chapters.
+    "地质": "地脉",
+    "软组织": "筋肉",
+    "骨骼密度": "筋骨强度",
+    "微观粗糙度": "纹理粗细",
+    "化学残留": "气息残留",
+    "光学特征": "表象特征",
+    "声波": "音波",
+    "空间轴": "方位线",
+    "时间轴": "时序线",
+    "成功率": "把握",
+    "频率递增": "律动渐强",
+    "来源判定": "来历研判",
+    "断层网络": "断裂脉络",
 }
 
 
