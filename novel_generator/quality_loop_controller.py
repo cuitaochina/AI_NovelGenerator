@@ -1478,6 +1478,7 @@ class QualityLoopController:
         weakest_dim_last = None
         weakest_dim_streak = 0
         force_targeted_recovery = False
+        _force_targeted_next_iter = False  # FIX-I: one-shot flag
         no_change_streak = 0
 
         logging.info(
@@ -1530,12 +1531,20 @@ class QualityLoopController:
                 0.2 + (iteration * 0.05),
             )
 
-            # If we just rolled back, don't re-eval, use cached scores
             if iteration > 0 and current_content == best_content and best_scores:
                 scores = best_scores.copy()
-                logging.info(f"  [Iter {iteration}] Using cached scores for best content.")
             else:
                 scores = self.analyzer.analyze_content(current_content, chapter_num=chapter_num)
+
+            # FIX-I: Per-iteration reset of force_targeted_recovery, then apply
+            # the one-shot regression flag. The body-level triggers (parse-
+            # failure, weakest-dim-stagnation, no-change) re-set it to True
+            # during the iteration if their condition is still active, so
+            # resetting here is safe and prevents the flag from going sticky.
+            force_targeted_recovery = False
+            if _force_targeted_next_iter:
+                force_targeted_recovery = True
+                _force_targeted_next_iter = False
 
             if persistent_feedback:
                 scores.update(persistent_feedback)
@@ -2258,6 +2267,17 @@ class QualityLoopController:
 
                 # Rollback to best
                 current_content = best_content
+
+                # FIX-I: Force targeted recovery on the NEXT iteration only, so the
+                # loop does not destroy best_content with another full rewrite.
+                # Root cause of 4.0->5.5->4.0 oscillation: the loop reverted to
+                # a good version but then full-rewrote it again, re-introducing
+                # the same problems. One-shot: structural-conflict full rewrites
+                # are still allowed on subsequent iterations if needed.
+                _force_targeted_next_iter = True
+                logging.info(
+                    f"  [Iter {iteration}] FIX-I: regression rollback -> forcing targeted recovery next iteration."
+                )
 
                 # 🆕 Fix 1.4: 差异化重试策略
                 # 提升temperature增加探索空间
