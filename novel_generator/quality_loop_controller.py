@@ -459,6 +459,21 @@ _MODERN_VOCAB_REPLACEMENTS = {
     "频率递增": "律动渐强",
     "来源判定": "来历研判",
     "断层网络": "断裂脉络",
+    # FIX-G-extend2: detection-list terms that had no replacement (left the
+    # loop unable to deterministically fix what it detected).
+    "核心力量": "丹田底气",
+    "核心爆发力": "丹田爆发",
+    "几分钟": "几息",
+    "数分钟": "十几息",
+    "绝对背风": "死绝下风",
+    "感应等级": "感应层次",
+    "感知精度": "感知敏锐",
+    "灵韵总量": "灵韵厚薄",
+    "附着机制": "附着之理",
+    "排列密码": "排列暗纹",
+    "肌肉记忆": "身体本能",
+    "检测精度": "感应精微",
+    "版本": "卷本",
 }
 
 
