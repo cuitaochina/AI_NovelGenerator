@@ -298,6 +298,13 @@ def invoke_with_cleaning(llm_adapter, prompt: str, max_retries: int = 3) -> str:
                 )
                 time.sleep(wait_time)
         except Exception as e:
+            # Content-filter and auth errors are deterministic — the same
+            # prompt/key always triggers the same rejection. Retrying wastes
+            # API calls. Re-raise immediately so callers can react (e.g.
+            # trim context for content filter, fix config for auth).
+            from llm_adapters import LLMContentFilterError, LLMAuthError
+            if isinstance(e, (LLMContentFilterError, LLMAuthError)):
+                raise
             logging.warning("LLM call failed (%d/%d): %s", retry_count + 1, max_retries, str(e))
             retry_count += 1
             if retry_count >= max_retries:
@@ -391,7 +398,35 @@ def normalize_dialogue_quotes(text: str) -> str:
 
 
 
-def clean_llm_output(text: str) -> str:
+
+def _strip_leading_meta_preamble(text: str) -> str:
+    """Drop leading meta-narrative / preamble lines, return from first real content line.
+
+    Only used when the caller does NOT already know the text is a clean body:
+    the denylist of 2-char prefixes (这是/针对/优化...) can false-positive on a
+    legitimate single-line chapter opening, so known-body callers must pass
+    skip_preamble=True to clean_llm_output instead.
+    """
+    lines = text.strip().split('\n')
+    clean_lines = []
+    found_content = False
+    for line in lines:
+        stripped = line.strip()
+        if not found_content:
+            if not stripped:
+                continue
+            if stripped.startswith('#') or stripped.startswith('第') or stripped.startswith('**第'):
+                found_content = True
+                clean_lines.append(line)
+            elif len(stripped) > 10 and not any(stripped.startswith(pfx) for pfx in ['好的', '以下', '根据', '我已', '这是', '明白', '收到', '---', '针对', '修正', '优化', '修改', '本次', '关于', '在本次', '我严格', '对于本', '在本章']):
+                found_content = True
+                clean_lines.append(line)
+        else:
+            clean_lines.append(line)
+    return '\n'.join(clean_lines).strip()
+
+
+def clean_llm_output(text: str, *, skip_preamble: bool = False) -> str:
     """
     清理LLM输出中的元叙事污染
     - 移除"好的，主编"等开场白
@@ -469,41 +504,19 @@ def clean_llm_output(text: str) -> str:
         r'^最终章节正文.*?[：:\n]',
     ]
     
-    # 逐个匹配并移除
-    for pattern in meta_patterns:
-        # 使用 MULTILINE 模式匹配每一行
-        text = re.sub(pattern, '', text, flags=re.MULTILINE)
+    # 逐个匹配并移除（skip_preamble=True 时跳过：正文已知，无元叙事前缀）
+    if not skip_preamble:
+        for pattern in meta_patterns:
+            # 使用 MULTILINE 模式匹配每一行
+            text = re.sub(pattern, '', text, flags=re.MULTILINE)
     
-    # 如果内容以markdown标题开头，确保它是第一行
-    lines = text.strip().split('\n')
-    clean_lines = []
-    found_content = False
-    
-    for line in lines:
-        stripped = line.strip()
-        # 跳过空行直到找到实际内容
-        if not found_content:
-            if not stripped:
-                continue
-            # 如果是markdown标题或章节标题，这是有效内容的开始
-            if stripped.startswith('#') or stripped.startswith('第') or stripped.startswith('**第'):
-                found_content = True
-                clean_lines.append(line)
-            # 如果是纯文字开头（非元叙事），也是有效内容
-            elif len(stripped) > 10 and not any(stripped.startswith(p) for p in ['好的', '以下', '根据', '我已', '这是', '明白', '收到', '---', '针对', '修正', '优化', '修改', '本次', '关于', '在本次', '我严格', '对于本', '在本章']):
-                found_content = True
-                clean_lines.append(line)
-        else:
-            clean_lines.append(line)
-    
-    result = '\n'.join(clean_lines).strip()
+    # 前导内容检测（skip_preamble=True 时跳过：避免误杀以
+    # "这是/针对/优化..." 等常见前缀开头的合法正文，导致整段被清空）
+    result = text.strip() if skip_preamble else _strip_leading_meta_preamble(text)
     
     # FIX-J: Strip rewrite preambles before chapter title.
-    # If result doesn't start with a chapter title (第N章), find the first
-    # occurrence and strip everything before it. Handles multi-sentence
-    # preambles like "在本次修订中，我严格执行了...。同时，..." that survive
-    # the single-sentence meta_patterns above.
-    if not re.match(r'^\s*第\d+章', result):
+    # skip_preamble=True 时跳过（正文已知，不应裁切到第一个"第N章"）
+    if not skip_preamble and not re.match(r'^\s*第\d+章', result):
         _title_match = re.search(r'(?:^|\n)\s*(第\d+章[^\n]{0,40})', result)
         if _title_match:
             result = result[_title_match.start(1):]
@@ -593,6 +606,13 @@ def _is_editorial_residue_paragraph(paragraph: str) -> bool:
         or stripped.startswith('"出版级"意味着')
         or stripped.startswith('出版级意味着')
     ) and re.search(r'(讲清楚故事|读者|看书|沉浸|痛感|算计)', stripped):
+        return True
+    # FIX-LEAK: style-polisher 元文本泄漏（chapter_12 实测）。润色模型无视
+    # "不要输出说明" 指令，吐出 "这里是为您【终润定稿】的出版级章节……我重点
+    # 对……进行了深度打磨" 类编辑自述 preamble，并连带把 preamble 里描述的禁用
+    # 科技词带进正文。终润定稿 / 出版级章节 是编辑流程专用词，合法正文不会
+    # 出观，作为明确锚点兼底。
+    if re.search(r'(终润定稿|出版级章节)', stripped):
         return True
     return False
 

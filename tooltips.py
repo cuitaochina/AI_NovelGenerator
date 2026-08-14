@@ -3,8 +3,11 @@
 
 tooltips = {
     "api_key": "在这里填写你的API Key。如果使用OpenAI官方接口，请在 https://platform.openai.com/account/api-keys 获取。",
-    "base_url": "模型的接口地址。若使用OpenAI官方：https://api.openai.com/v1。若使用Ollama本地部署，则类似 http://localhost:11434/v1。调用Gemini模型则无需填写。",
-    "interface_format": "指定LLM接口兼容格式，可选DeepSeek、OpenAI、Ollama、ML Studio、Gemini等。\n\n注意："+
+    "base_url": "模型的接口地址。若使用OpenAI官方：https://api.openai.com/v1。若使用Ollama本地部署，则类似 http://localhost:11434/v1。调用Gemini模型则无需填写。\n"+
+                     "智谱AI请使用：https://open.bigmodel.cn/api/paas/v4 (不要包含/chat/completions)\n"+
+                     "智谱AI API Key格式: 通常以'.'分隔，如: xxx.xxx.xxx\n"+
+                     "注意：智谱AI有速率限制，如遇429错误请稍后重试",
+    "interface_format": "指定LLM接口兼容格式，可选DeepSeek、OpenAI、Ollama、ML Studio、Gemini、智谱AI等。\n\n注意："+
                         "OpenAI 兼容是指的可以通过该标准请求的任何接口，不是只允许使用api.openai.com接口\n"+
                         "例如Ollama接口格式也兼容OpenAI，可以无需修改直接使用\n"+
                         "ML Studio接口格式与OpenAI接口格式也一致。",
@@ -34,5 +37,8 @@ tooltips = {
     "key_items": "在本章中出现的重要道具、线索或物品。",
     "scene_location": "本章主要发生的地点或场景描述。",
     "time_constraint": "本章剧情中涉及的时间压力或时限设置。",
-    "interface_config": "选择你要使用的AI接口配置。"
+    "webdav_target_dir": "WebDAV 远端目录名。用于存放/恢复配置文件（config.json）。留空时默认使用 AI_Novel_Generator。",
+    "interface_config": "选择你要使用的AI接口配置。",
+    "rewrite_llm_config": "质量闭环中执行长文重写的模型。建议设为与草稿相同的强写手（如 kimi-k3），避免弱写手重写强写手的稿子导致质量下滑。",
+    "polish_llm_config": "质量闭环中执行最终润色的模型。建议设为评分模型（如 GLM-5.2）以保持评审风格一致。"
 }

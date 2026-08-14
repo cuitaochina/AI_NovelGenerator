@@ -86,3 +86,39 @@ test.py
 uv.lock
 .python-version
 pyproject.toml
+
+# Local AI-tool / agent state directories
+.claude-plugin/
+.omc/
+.omo/
+.spec-workflow/
+.workbuddy-ai/
+.worktrees/
+.zread/
+
+# PowerShell accident artifacts
+$null
+stdout.txt
+
+# Scratch notes and debug dumps
+*_ctx.txt
+polish*.txt
+optimize_analysis.txt
+blueprint_EXCEPTION_*.txt
+blueprint_EXCEPTION_*.json
+temp_results_chapter_*.json
+
+# LLM runtime logs / dialogues
+llm_logs/
+llm_dialogues_by_chapter/
+
+# ML training data artifacts (config kept, data is generated)
+training_data.jsonl
+llama_factory_dataset_info.json
+
+# Novel output backups
+wxhyj_backup_*/
+
+# Engagement / scratch deliverables
+deliverables/
+thoughts/

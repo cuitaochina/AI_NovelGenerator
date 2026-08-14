@@ -1,4 +1,5 @@
 # ui/role_library.py
+import logging
 import os
 import tkinter as tk
 from tkinter import filedialog
@@ -370,7 +371,7 @@ class RoleLibrary:
                         if os.path.isfile(file_path):
                             os.unlink(file_path)
                     except Exception as e:
-                        print(f"删除文件{file_path}时出错: {e}")
+                        logging.getLogger(__name__).error(f"删除文件{file_path}时出错: {e}")
             os.makedirs(target_dir, exist_ok=True)
 
             # 调用LLM进行分析
@@ -1149,7 +1150,7 @@ class RoleLibrary:
                             dst = os.path.join(all_dir, role_file)
                             try:
                                 shutil.move(src, dst)
-                            except:
+                            except (OSError, shutil.Error):
                                 os.remove(dst)
                                 shutil.move(src, dst)
                 shutil.rmtree(cat_path)

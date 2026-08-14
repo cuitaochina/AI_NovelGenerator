@@ -7,7 +7,7 @@ from utils import read_file, save_string_to_txt, clear_file_content
 from ui.context_menu import TextWidgetContextMenu
 
 def build_character_tab(self):
-    self.character_tab = self.tabview.add("Character State")
+    self.character_tab = self.tabview.add("角色状态")
     self.character_tab.rowconfigure(0, weight=0)
     self.character_tab.rowconfigure(1, weight=1)
     self.character_tab.columnconfigure(0, weight=1)
@@ -38,11 +38,19 @@ def load_character_state(self):
     if not filepath:
         messagebox.showwarning("警告", "请先设置保存文件路径")
         return
-    filename = os.path.join(filepath, "character_state.txt")
+    candidates = ["character_state.txt", "Character_State.txt", "角色状态.txt"]
+    filename = None
+    for name in candidates:
+        path = os.path.join(filepath, name)
+        if os.path.exists(path):
+            filename = path
+            break
+    if filename is None:
+        filename = os.path.join(filepath, "character_state.txt")
     content = read_file(filename)
     self.character_text.delete("0.0", "end")
     self.character_text.insert("0.0", content)
-    self.log("已加载 character_state.txt 到编辑区。")
+    self.log(f"已加载角色状态文件：{os.path.basename(filename)} 到编辑区。")
 
 def save_character_state(self):
     filepath = self.filepath_var.get().strip()

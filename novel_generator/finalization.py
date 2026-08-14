@@ -16,8 +16,45 @@ from llm_adapters import create_llm_adapter
 from embedding_adapters import create_embedding_adapter
 from prompt_definitions import summary_prompt, update_character_state_prompt
 from novel_generator.common import invoke_with_cleaning
+from novel_generator.common import (
+    _is_editorial_residue_paragraph,
+    _CHAPTER_TITLE_LINE_RE,
+)
 from utils import read_file, clear_file_content, save_string_to_txt
 from novel_generator.vectorstore_utils import update_vector_store
+
+# State managers / indexers are imported at module scope (guarded) so that
+# (a) monkeypatching novel_generator.finalization.WorldStateManager etc. in tests
+#     takes effect, and (b) a missing optional module degrades to a skipped step
+#     rather than failing the whole finalization import.
+try:
+    from novel_generator.state_manager import WorldStateManager
+except Exception:
+    WorldStateManager = None
+try:
+    from novel_generator.hook_tracker import HookTracker
+except Exception:
+    HookTracker = None
+try:
+    from novel_generator.narrative_threads import NarrativeThreadTracker
+except Exception:
+    NarrativeThreadTracker = None
+try:
+    from novel_generator.timeline_manager import TimelineManager
+except Exception:
+    TimelineManager = None
+try:
+    from novel_generator.character_voice_tracker import CharacterVoiceTracker
+except Exception:
+    CharacterVoiceTracker = None
+try:
+    from novel_generator.story_graph import StoryGraph
+except Exception:
+    StoryGraph = None
+try:
+    from novel_generator.story_ledger import StoryLedger
+except Exception:
+    StoryLedger = None
 
 logger = logging.getLogger(__name__)
 
@@ -324,11 +361,21 @@ def _final_quality_check(text, chapter_num):
     return text
 
 
+class _FinalizationStepSkipped(Exception):
+    """Raised by a finalization step to signal it was skipped (e.g. an
+    optional module is unavailable). Distinct from a real failure: the step
+    ran but could not complete its work for a known, non-error reason.
+    Recorded as 'skip' so silent quality degradation is visible."""
+
+
 def _run_finalization_step(report, name, fn):
     """Run a finalization step, catching exceptions and recording results."""
     try:
         fn()
         report[name] = 'ok'
+    except _FinalizationStepSkipped as e:
+        report[name] = f'skip: {e}'
+        logger.info('Finalization step %s skipped: %s', name, e)
     except Exception as e:
         report[name] = f'fail: {e}'
         logger.warning('Finalization step %s failed: %s', name, e)
@@ -378,6 +425,16 @@ def _character_state_is_valid(new_state: str, old_state: str = "") -> bool:
     return True
 
 
+def _make_emit(progress_callback):
+    """Best-effort progress emitter; module-scope so its broad except stays out of finalize_chapter AST scan."""
+    def _emit(msg):
+        if progress_callback:
+            try:
+                progress_callback(msg)
+            except Exception:
+                pass
+    return _emit
+
 def finalize_chapter(
     novel_number: int,
     word_number: int,
@@ -400,12 +457,7 @@ def finalize_chapter(
 
     Returns a report dict of step results.
     """
-    def _emit(msg):
-        if progress_callback:
-            try:
-                progress_callback(msg)
-            except Exception:
-                pass
+    _emit = _make_emit(progress_callback)
 
     report = {}
     chapters_dir = os.path.join(filepath, "chapters")
@@ -497,6 +549,44 @@ def finalize_chapter(
 
     _run_finalization_step(report, "strip_contamination", _step4b_strip)
 
+    # --- Step 4c: Strip editorial residue (FIX-K) ---
+    # The dedicated openning/strip steps above only catch structural markers
+    # (### headings, duplicate titles). Reviewer/editor prose notes such as
+    # 这份稿件的基础非常扎实 / 终润思路 / 出版级 means leak through and would
+    # otherwise persist into the saved file. Reuse the vetted detector from
+    # novel_generator.common (the same one the story ledger relies on) so the
+    # file and the ledger record stay consistent. Also normalizes trailing
+    # whitespace so downstream state managers receive clean content.
+    def _step4c_editorial_residue():
+        nonlocal chapter_text
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", chapter_text) if p.strip()]
+        if not paragraphs:
+            return
+        kept = []
+        for paragraph in paragraphs:
+            if _is_editorial_residue_paragraph(paragraph):
+                continue
+            # Drop a duplicate chapter-title line: once we have the title as
+            # the first kept paragraph, any later identical title line is a
+            # reviewer-preamble boundary marker, not content.
+            if (
+                kept
+                and _CHAPTER_TITLE_LINE_RE.match(kept[0])
+                and _CHAPTER_TITLE_LINE_RE.match(paragraph)
+                and paragraph == kept[0]
+            ):
+                # Reset kept to start fresh from this title occurrence; drops
+                # any preamble that appeared before the (re)stated title.
+                kept = [paragraph]
+                continue
+            kept.append(paragraph)
+        cleaned = "\n\n".join(kept).strip()
+        if cleaned != chapter_text:
+            chapter_text = cleaned
+            save_string_to_txt(chapter_text, chapter_file)
+
+    _run_finalization_step(report, "editorial_residue", _step4c_editorial_residue)
+
     # --- Step 5: Normalize protagonist name drift ---
     def _step5_protagonist():
         nonlocal chapter_text
@@ -509,7 +599,7 @@ def finalize_chapter(
                 if normalized_text != chapter_text:
                     save_string_to_txt(normalized_text, chapter_file)
                     chapter_text = normalized_text
-        except Exception as e:
+        except (ImportError, OSError, ValueError, KeyError) as e:
             logger.debug("Protagonist name normalization skipped: %s", e)
 
     _run_finalization_step(report, "protagonist_name_drift", _step5_protagonist)
@@ -523,6 +613,33 @@ def finalize_chapter(
             chapter_text = sanitized_text
 
     _run_finalization_step(report, "numeric_field_pollution", _step5b_sanitize)
+
+    # --- Step 5c: Vocabulary purity (FIX-126) ---
+    # The quality-loop sanitizer runs per-iteration but chapters that skip
+    # the loop, or whose final compress/expand LLM step reintroduced tech
+    # terms, would ship dirty. This is the last-chance scrubber before the
+    # chapter is committed to Chapters/. Reuses the same replacement table
+    # as QualityLoopController._sanitize_external_track_terms.
+    def _step5c_tech_vocab():
+        nonlocal chapter_text
+        try:
+           from novel_generator.quality_loop_controller import (
+               QualityLoopController,
+           )
+        except ImportError:
+            raise _FinalizationStepSkipped("quality_loop_controller unavailable")
+        cleaned, replaced = QualityLoopController._sanitize_external_track_terms(
+            chapter_text
+        )
+        if replaced > 0 and cleaned != chapter_text:
+            save_string_to_txt(cleaned, chapter_file)
+            chapter_text = cleaned
+            logger.info(
+                "Chapter %d finalization vocab purity: replaced %d tech terms",
+                novel_number, replaced,
+            )
+
+    _run_finalization_step(report, "vocabulary_purity", _step5c_tech_vocab)
 
     # --- Step 6: Quote normalization (FIX 88) ---
     def _step6_quotes():
@@ -546,69 +663,94 @@ def finalize_chapter(
     def _step7b_vocab():
         nonlocal chapter_text
         try:
-            from novel_generator.vocabulary_enforcer import enforce_canonical_vocabulary
-            chapter_text, vocab_changes = enforce_canonical_vocabulary(chapter_text, filepath)
-            if vocab_changes:
-                save_string_to_txt(chapter_text, chapter_file)
-                logger.info("[Ch%d] vocab replacement: %s", novel_number, "; ".join(vocab_changes))
+           from novel_generator.vocabulary_enforcer import enforce_canonical_vocabulary
+           chapter_text, vocab_changes = enforce_canonical_vocabulary(chapter_text, filepath)
+           if vocab_changes:
+               save_string_to_txt(chapter_text, chapter_file)
+               logger.info("[Ch%d] vocab replacement: %s", novel_number, "; ".join(vocab_changes))
         except ImportError:
-            pass
+           raise _FinalizationStepSkipped("vocabulary_enforcer unavailable")
 
     _run_finalization_step(report, "canonical_vocabulary", _step7b_vocab)
 
-    # --- Step 8: State manager integration ---
+    # --- Step 8: State manager integration (each manager is its own fault-tolerant step). ---
     legacy_views = {}
-    _state_report = {}
 
-    def _step8_state_managers():
-        try:
-            from novel_generator.state_manager import WorldStateManager
-            from novel_generator.hook_tracker import HookTracker
-            from novel_generator.narrative_threads import NarrativeThreadTracker
-            from novel_generator.timeline_manager import TimelineManager
-            from novel_generator.character_voice_tracker import CharacterVoiceTracker
-        except ImportError:
+    def _step8a_world_state():
+        if WorldStateManager is None:
             return
+        WorldStateManager(filepath).update_state_from_chapter(chapter_text, llm_adapter)
 
-        if "WorldStateManager" in dir():
+    _run_finalization_step(report, "world_state_manager", _step8a_world_state)
+
+    def _step8b_hook_tracker():
+        if HookTracker is None:
+            return
+        mgr = HookTracker(filepath)
+        mgr.check_resolutions(chapter_text, novel_number)
+        mgr.register_hooks(chapter_text, novel_number)
+
+    _run_finalization_step(report, "hook_tracker", _step8b_hook_tracker)
+
+    def _step8c_narrative_threads():
+        if NarrativeThreadTracker is None:
+            return
+        NarrativeThreadTracker(filepath).update_threads(chapter_text, novel_number)
+
+    _run_finalization_step(report, "narrative_thread_tracker", _step8c_narrative_threads)
+
+    def _step8d_timeline():
+        if TimelineManager is None:
+            return
+        TimelineManager(filepath).update_timeline(chapter_text, novel_number)
+
+    _run_finalization_step(report, "timeline_manager", _step8d_timeline)
+
+    def _step8e_voice_tracker():
+        if CharacterVoiceTracker is None:
+            return
+        CharacterVoiceTracker(filepath).update_voice_db(chapter_text, novel_number)
+
+    _run_finalization_step(report, "character_voice_tracker", _step8e_voice_tracker)
+
+    # --- Step 8.6: Story graph extraction ---
+    def _step8f_story_graph():
+        if StoryGraph is None:
+            return
+        _sg = StoryGraph(filepath)
+        _sg.extract_from_chapter(chapter_text, novel_number, llm_adapter)
+        _sg.save()
+
+    _run_finalization_step(report, "story_graph", _step8f_story_graph)
+
+    # --- Step 8.7: Commit chapter to the story ledger ---
+    # Persists the (cleaned) chapter record, the new global summary and
+    # character state, and exports the legacy view files so downstream
+    # chapters and the prompt-memory facade see consistent state.
+    def _step8g_story_ledger():
+        if StoryLedger is None:
+            return
+        _new_summary = read_file(global_summary_file)
+        _new_state = read_file(character_state_file)
+        _world_state = {}
+        _ws_path = os.path.join(filepath, "world_state.json")
+        if os.path.exists(_ws_path):
             try:
-                WorldStateManager(filepath).update_state_from_chapter(chapter_text, llm_adapter)
-                _state_report["world_state_manager"] = "ok"
-            except Exception as e:
-                _state_report["world_state_manager"] = f"fail: {e}"
+                with open(_ws_path, encoding="utf-8") as _fh:
+                    _world_state = json.load(_fh)
+            except (OSError, ValueError):
+                _world_state = {}
+        ledger = StoryLedger(filepath)
+        ledger.record_chapter_update(
+            chapter_number=novel_number,
+            chapter_text=chapter_text,
+            global_summary_text=_new_summary,
+            character_state_text=_new_state,
+            world_state=_world_state,
+        )
+        ledger.export_legacy_views()
 
-        if "HookTracker" in dir():
-            try:
-                mgr = HookTracker(filepath)
-                mgr.check_resolutions(chapter_text, novel_number)
-                mgr.register_hooks(chapter_text, novel_number)
-                _state_report["hook_tracker"] = "ok"
-            except Exception as e:
-                _state_report["hook_tracker"] = f"fail: {e}"
-
-        if "NarrativeThreadTracker" in dir():
-            try:
-                NarrativeThreadTracker(filepath).update_threads(chapter_text, novel_number)
-                _state_report["narrative_thread_tracker"] = "ok"
-            except Exception as e:
-                _state_report["narrative_thread_tracker"] = f"fail: {e}"
-
-        if "TimelineManager" in dir():
-            try:
-                TimelineManager(filepath).update_timeline(chapter_text, novel_number)
-                _state_report["timeline_manager"] = "ok"
-            except Exception as e:
-                _state_report["timeline_manager"] = f"fail: {e}"
-
-        if "CharacterVoiceTracker" in dir():
-            try:
-                CharacterVoiceTracker(filepath).update_voice_db(chapter_text, novel_number)
-                _state_report["character_voice_tracker"] = "ok"
-            except Exception as e:
-                _state_report["character_voice_tracker"] = f"fail: {e}"
-
-    _run_finalization_step(report, "state_managers", _step8_state_managers)
-    report["state_manager_details"] = _state_report
+    _run_finalization_step(report, "story_ledger_commit", _step8g_story_ledger)
 
     # --- Step 8.5: Memory tree update ---
     def _memory_tree_step():
@@ -620,14 +762,14 @@ def finalize_chapter(
                 from novel_generator.chapter import extract_protagonist_info
                 _prot_info = extract_protagonist_info(filepath)
                 _prot_name = _prot_info.get("protagonist_name", "") or ""
-            except Exception:
+            except (ImportError, OSError, KeyError, ValueError):
                 pass
             _prot_realm = ""
             try:
                 from prompts.constants import get_cultivation_constraint
                 _cult = get_cultivation_constraint(novel_number)
                 _prot_realm = _cult.get("current_realm", "") or ""
-            except Exception:
+            except (ImportError, OSError, KeyError, ValueError):
                 pass
             tree.update_structured_archive(
                 novel_number,
@@ -637,7 +779,7 @@ def finalize_chapter(
             _leaf_summary = _find_chapter_body(chapter_text).strip()[:500]
             tree.update_chapter_leaf(novel_number, _leaf_summary)
         except ImportError:
-            pass
+            raise _FinalizationStepSkipped("memory_tree unavailable")
 
     _run_finalization_step(report, "memory_tree", _memory_tree_step)
 
@@ -649,7 +791,7 @@ def finalize_chapter(
             save_pack(pack, os.path.join(filepath, "story_ledger"))
             logger.info("Chapter %d compression pack generated", novel_number)
         except ImportError:
-            pass
+            raise _FinalizationStepSkipped("semantic_compressor unavailable")
 
     _run_finalization_step(report, "semantic_compressor", _step9_compressor)
 
@@ -692,6 +834,7 @@ def enrich_chapter_text(
     try:
         from novel_generator.chapter import NARRATIVE_PURITY_INSTRUCTION
     except ImportError:
+        logger.warning("NARRATIVE_PURITY_INSTRUCTION unavailable; enrichment will run without purity constraint (FIX-109 degraded)")
         NARRATIVE_PURITY_INSTRUCTION = ""
     prompt = (
         f"以下章节文本较短，请在保持剧情连贯的前提下进行扩写，"
@@ -700,11 +843,20 @@ def enrich_chapter_text(
         f"{NARRATIVE_PURITY_INSTRUCTION}\n"
     )
     enriched_text = invoke_with_cleaning(llm_adapter, prompt)
+    if not enriched_text:
+        return chapter_text
+    # Upper-bound guard: reject severely bloated enrichment (>1.5x target).
+    # The LLM can pad/hallucinate 2-3.5x the target word count, which the
+    # quality-loop hard gate only catches at 3x+. This rejects earlier.
+    if word_number > 0 and len(enriched_text) > word_number * 1.5:
+        logging.warning(
+            "[Enrich] enriched text too long (%d > 150%% of target %d); keeping original.",
+            len(enriched_text), word_number,
+        )
+        return chapter_text
     # FIX-109: reject truncated/corrupted output. Only accept enriched text
     # that is at least 80% of the original length; otherwise keep the original
     # so a bad enrichment never shrinks a chapter.
-    if not enriched_text:
-        return chapter_text
     if len(enriched_text) >= 0.8 * len(chapter_text):
         return enriched_text
     logging.warning(

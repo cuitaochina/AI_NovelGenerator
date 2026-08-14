@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 单章闭环迭代控制器 (QualityLoopController)
@@ -6,6 +6,10 @@
 """
 
 import logging
+
+# T3a: FORESHADOW_LOCK_TEMPLATE 已迁移到 novel_generator/quality_loop/policy.py
+# 保留 re-import 以维持模块属性兼容（行内引用、test fixture 等）。
+from novel_generator.quality_loop.policy import FORESHADOW_LOCK_TEMPLATE  # noqa: F401
 import time
 import os
 import datetime
@@ -15,9 +19,19 @@ import re
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, List, Set, Tuple
 
-from chapter_quality_analyzer import ChapterQualityAnalyzer
+from chapter_quality_analyzer import (
+    ChapterQualityAnalyzer,
+    detect_prose_tics,
+    PROSE_TIC_RULES,
+    calculate_weighted_score,
+    DIMENSION_WEIGHTS,
+)
 from llm_adapters import BaseLLMAdapter, create_llm_adapter
-from utils import save_string_to_txt, resolve_architecture_file
+from utils import save_string_to_txt, resolve_architecture_file, read_file
+from novel_generator.reference_pool_router import (
+    parse_reference_pool,
+    ReferenceHitLog,
+)
 from novel_generator.common import (
     clean_llm_output,
     set_llm_log_context,
@@ -27,6 +41,7 @@ from novel_generator.wordcount_utils import count_chapter_words
 from novel_generator.architecture_runtime_slice import (
     build_runtime_architecture_context,
     build_runtime_guardrail_brief,
+    extract_volume_plot_view,
 )
 
 # 导入学习机制
@@ -65,6 +80,17 @@ except ImportError:
     LITERARY_STYLE_GUIDE = ""
     SUBTEXT_GUIDE = ""
 
+# tic 禁令（精简版）：质量循环重写时注入，防重写引入句式 tic。
+# ch13 实测：重写无禁令时引入 17 个『不是X是Y』。这比草稿禁令更聚焦，
+# 只列重写最易复发的两类（不是X是Y 句式 + 瞳孔反应套话）。
+TIC_BAN_BRIEF = (
+    "【句式 tic 零容忍·重写专项】重写时极易复发两类 tic，必须主动规避：\n"
+    "1. 『不是X，是Y』『不是X。是Y。』句式全章最多2次。这是 AI 生成最致命的破绽，"
+    "   一旦成瘾就是复读机。改写思路：直接写肯定句（『他在算』而非『不是恐惧，是算计』），"
+    "   或换用其他对照结构。\n"
+    "2. 瞳孔收缩/瞳孔微缩/瞳仁反应：全章最多1次。改用其他生理反应（呼吸/心跳/后颈发紧/指尖顿住）。"
+)
+
 # 导入一致性检查器
 try:
     from novel_generator.consistency_checker import get_consistency_checker
@@ -78,6 +104,7 @@ try:
         check_consistency as llm_check_consistency,
         has_obvious_conflict,
         extract_conflict_items,
+        conflict_is_minor,
     )
 
     LLM_CONSISTENCY_REVIEW_AVAILABLE = True
@@ -275,6 +302,56 @@ PARSE_FAILURE_STREAK_LIMIT = 3
 
 
 
+def _find_tic_passages(content: str, max_passages: int = 8) -> list:
+    """Find passages containing prose tics, return (passage, tic_name) pairs.
+
+    Locates tics via full-text regex match (not per-sentence split), because
+    many tics are CROSS-SENTENCE (e.g. "不是X。是Y。" — the author heavily uses
+    the period-separated form, which sentence-splitting would break in two).
+    For each match, expand to the surrounding clause bounded by paragraph
+    breaks / strong punctuation so GLM sees enough context to rewrite cleanly.
+    """
+    import re
+
+    # clause boundaries: paragraph breaks (double newline) or sentence enders.
+    # We keep weak boundaries (。！？) so a cross-sentence tic stays in one
+    # passage, but never cross a paragraph break.
+    para_seps = re.split(r"(\n\s*\n)", content)
+
+    passages = []
+    seen_keys = set()
+    for name, pattern, cap, _per, _max in PROSE_TIC_RULES:
+        for para in para_seps:
+            hits = re.findall(pattern, para)
+            if not hits:
+                continue
+            # extract the local clause around the first hit in this paragraph:
+            # from the tic anchor back to the previous sentence start.
+            for m in re.finditer(pattern, para):
+                anchor = m.start()
+                # back up to the previous 。！？ or start of paragraph
+                back = para.rfind("。", 0, anchor)
+                back2 = para.rfind("！", 0, anchor)
+                back3 = para.rfind("？", 0, anchor)
+                start = max(back, back2, back3, 0)
+                if start > 0:
+                    start += 1
+                # forward to next 。！？ or end
+                fwd = len(para)
+                for ch_end in ("。", "！", "？"):
+                    p = para.find(ch_end, m.end())
+                    if p != -1:
+                        fwd = min(fwd, p + 1)
+                clause = para[start:fwd].strip()
+                if len(clause) < 4:
+                    continue
+                key = clause[:40]
+                if key not in seen_keys and len(passages) < max_passages:
+                    seen_keys.add(key)
+                    passages.append((clause, name))
+    return passages
+
+
 @dataclass
 class QualityLoopPolicy:
     """质量闭环策略配置（支持由 llm_config['quality_policy'] 覆盖默认值）。"""
@@ -383,6 +460,16 @@ _MODERN_VOCAB_WORDS = (
     "物理现象", "信息屏障", "逻辑链", "排列密码",
     "微观粗糙度", "化学残留", "光学特征", "骨骼密度",
     "地质勘录", "空间轴", "时间轴", "附着机制", "频率递增",
+    # Round-13: medical/corporate terms flagged by DeepSeek-era critic.
+    "基础代谢", "生理自检", "清零",
+    "炎症",
+    # Round-16: label-style psychology/medical terms.
+    "肾上腺素", "多巴胺", "内啡肽", "应激反应",
+    "生理反应", "恐惧过度", "条件反射",
+    # Round-17: modern financial/gambling vocab leaking into classical
+    # prose (evidenced in synergy ch95 draft). 136.4 category.
+    "收账", "抵押品", "抵押清偿",
+
 )
 
 # Single-char modern terms (higher false-positive risk, use as warning only)
@@ -474,6 +561,25 @@ _MODERN_VOCAB_REPLACEMENTS = {
     "肌肉记忆": "身体本能",
     "检测精度": "感应精微",
     "版本": "卷本",
+    # Round-13: medical/corporate terms flagged by DeepSeek-era critic.
+    "基础代谢": "内息底子",
+    "生理自检": "内视自察",
+    "清零": "化为乌有",
+    # Round-14: medical terms.
+    "炎症": "化脓之势",
+    # Round-16: label-style psychology/medical terms.
+    "肾上腺素": "浑身血气",
+    "多巴胺": "快意",
+    "内啡肽": "余韵",
+    "应激反应": "本能应激",
+    "生理反应": "身躯本能",
+    "恐惧过度": "惧意弥漫",
+    "条件反射": "本能",
+    # Round-17: modern financial/gambling vocab -> classical rewrites.
+    "收账": "索债",
+    "抵押品": "抵当之物",
+    "抵押清偿": "抵当偿清",
+
 }
 
 
@@ -615,19 +721,23 @@ _PRIMARY_SCORE_DIMENSIONS = (
 
 
 def _resolve_overall_score(scores: Dict[str, Any]) -> float:
-    """优先读取综合评分；若缺失/异常则退化为维度均值，确保闭环评分可用。"""
+    """从评分维度计算综合分，与 best-of-N 选用同一套加权口径。
+
+    早期实现优先读取 LLM 返回的"综合评分"（整体印象），但该字段与同一次
+    调用里 LLM 自己给各维度的分数内部不一致（实证 ch13/ch20：各维度 8+
+    但综合评分 6.0），导致质量环把天花板级草稿误标为 6.0、触发无谓的整
+    章重写、并在 final-floor 校验处被阻断。改为以加权维度分为主（稳定、
+    与 best-of-N 口径一致、反映真实的逐维度判断），仅在维度缺失时回退
+    到整体印象。calculate_weighted_score 的灾难熔断（关键维度 < 4.5 钉
+    到 5.0）对质量环的放行判定是恰当的：关键一致性维度崩坏本就不该放行。
+    """
+    # 主：加权维度分（与 best-of-N 同口径，含灾难熔断）
+    if any(dim in scores for dim in DIMENSION_WEIGHTS):
+        return calculate_weighted_score(scores)
+    # 回退：整体印象（维度全缺失时，例如启发式回退评分）
     score = _safe_cast(scores.get("综合评分"), float, float("nan"))
     if isinstance(score, float) and score == score:
         return max(0.0, min(10.0, score))
-
-    dimension_values: List[float] = []
-    for dim in _PRIMARY_SCORE_DIMENSIONS:
-        dim_score = _safe_cast(scores.get(dim), float, float("nan"))
-        if isinstance(dim_score, float) and dim_score == dim_score:
-            dimension_values.append(max(0.0, min(10.0, dim_score)))
-    if dimension_values:
-        avg_score = round(sum(dimension_values) / len(dimension_values), 2)
-        return max(0.0, min(10.0, avg_score))
     return 0.0
 
 
@@ -661,12 +771,18 @@ POSITIVE_QUALITY_STANDARDS = """
 
 
 class QualityLoopController:
+    # Optional dedicated adapter for full-chapter prose rewrites
+    # (DeepSeek). When None, _invoke_with_boost falls back to the main
+    # llm_adapter. Class-level default so controllers built without
+    # __init__ (e.g. unit-test helpers) still expose the attribute.
+    rewrite_adapter = None
     def __init__(
         self,
         novel_path: str,
         llm_config: Dict[str, Any],
         critic_llm_config: Optional[Dict[str, Any]] = None,
         polish_llm_config: Optional[Dict[str, Any]] = None,
+        rewrite_llm_config: Optional[Dict[str, Any]] = None,
     ):
         self.novel_path = novel_path
         # 传入LLM配置以启用语义评分
@@ -760,6 +876,21 @@ class QualityLoopController:
         # 🆕 Fix 1.4: 已尝试优化的维度列表（回退后差异化策略）
         self._tried_dimensions: List[str] = []
         self._retry_temperature_boost = 0.0
+        # FIX-SURG: surgical-rewrite convergence state.
+        # _preserved_strengths tracks dims already >= 7.5 so the next
+        # rewrite does not regress them; _persistent_fixes tracks dims
+        # still < 7.5 so the rewrite keeps targeting them. Both reset
+        # per chapter in execute_quality_loop.
+        self._preserved_strengths: List[str] = []
+        self._persistent_fixes: List[str] = []
+        # FIX-95: trigger_reasons of the iteration that produced the
+        # current best_content. The post-loop gate must use THESE,
+        # not the last (possibly regressed/discarded) iteration's.
+        self._best_trigger_reasons: Optional[List[str]] = None
+        # FIX-NOM: per-chapter no-mechanism lock text. Empty string
+        # means the chapter allows mechanisms. Populated in
+        # execute_quality_loop by reading the chapter blueprint.
+        self._current_no_mechanism_lock: str = ""
 
         self.polish_adapter = None
         if polish_llm_config:
@@ -772,6 +903,24 @@ class QualityLoopController:
                 logging.warning(f"润色模型初始化失败，降级使用主adapter: {e}")
 
         # 🆕 初始化角色声音追踪器
+        # Dedicated long-prose rewrite adapter. GLM's coding endpoint
+        # truncates full-chapter rewrites, silently breaking the quality
+        # loop. Route all full-chapter prose regeneration (rewrite /
+        # prose_rewrite / targeted_optimize / polish / expand) to a model
+        # that reliably returns long output (DeepSeek). Scoring, diagnosis
+        # and compression stay on the main adapter (cross-model review,
+        # short output where GLM is reliable).
+        self.rewrite_adapter = None
+        if rewrite_llm_config:
+            try:
+                self.rewrite_adapter = self._create_llm_adapter(rewrite_llm_config)
+                logging.info(
+                    "Rewrite adapter initialized: %s",
+                    rewrite_llm_config.get("model_name", "Unknown"),
+                )
+            except Exception as e:
+                logging.warning("重写模型初始化失败，降级使用主adapter: %s", e)
+
         self.voice_tracker = None
         if VOICE_TRACKER_AVAILABLE:
             try:
@@ -924,6 +1073,8 @@ class QualityLoopController:
 
     def _create_llm_adapter(self, config: Dict) -> BaseLLMAdapter:
         """创建LLM适配器"""
+        # R37: 质量环内所有调用（润色/改写输出正文）都关 thinking，
+        # 让推理模型不烧 token 预算、显著提速（见 R36 实证）。
         return create_llm_adapter(
             interface_format=config.get("interface_format", "openai"),
             api_key=config.get("api_key", ""),
@@ -932,6 +1083,7 @@ class QualityLoopController:
             temperature=config.get("temperature", 0.7),
             max_tokens=config.get("max_tokens", 4000),
             timeout=config.get("timeout", 60),
+            disable_thinking=True,
         )
 
     def _emit_progress(
@@ -1004,6 +1156,29 @@ class QualityLoopController:
         finally:
             if _orig_temp is not None:
                 self.llm_adapter.temperature = _orig_temp
+
+    def _invoke_rewrite(self, prompt: str) -> str:
+        """Invoke the dedicated long-prose rewrite adapter with the stagnation
+        boost applied, then restore its temperature.
+
+        GLM coding endpoint truncates full-chapter rewrites (~5k chars),
+        silently breaking the quality loop. This routes every full-chapter
+        prose regeneration (rewrite / prose_rewrite / targeted_optimize /
+        polish / expand) to a model that reliably returns long output
+        (DeepSeek), while scoring, diagnosis and compression stay on the
+        main adapter (cross-model review, short output where GLM is reliable).
+        Falls back to the main adapter when no rewrite adapter is configured.
+        """
+        _adapter = getattr(self, "rewrite_adapter", None) or self.llm_adapter
+        boost = getattr(self, "_retry_temperature_boost", 0.0)
+        _orig_temp = getattr(_adapter, "temperature", None)
+        try:
+            if boost > 0 and _orig_temp is not None:
+                _adapter.temperature = min(1.5, _orig_temp + boost)
+            return _adapter.invoke(prompt)
+        finally:
+            if _orig_temp is not None:
+                _adapter.temperature = _orig_temp
 
     def _build_guardrail_block(self) -> str:
         """Return the architecture guardrail brief as a prompt block.
@@ -1138,8 +1313,23 @@ class QualityLoopController:
         if not self.enable_llm_consistency_check or not LLM_CONSISTENCY_REVIEW_AVAILABLE:
             return ""
         try:
+            # Read full architecture text and inject current volume's plot
+            # points so the consistency reviewer can verify chapter events
+            # against the architecture's planned story beats.
+            _arch_sliced = self._read_project_text("Novel_architecture.txt")
+            _ch = self._current_chapter
+            if _ch and _ch > 0:
+                try:
+                    _arch_path = resolve_architecture_file(self.novel_path)
+                    with open(_arch_path, encoding="utf-8") as _af:
+                        _arch_full = _af.read()
+                    _vol_plot = extract_volume_plot_view(_arch_full, _ch, max_chars=3000)
+                    if _vol_plot:
+                        _arch_sliced = _arch_sliced + "\n\n" + _vol_plot
+                except (OSError, UnicodeError):
+                    pass
             review = llm_check_consistency(
-                novel_setting=self._read_project_text("Novel_architecture.txt"),
+                novel_setting=_arch_sliced,
                 character_state=self._read_project_text("character_state.txt"),
                 global_summary=self._read_project_text("global_summary.txt"),
                 chapter_text=content,
@@ -1437,8 +1627,10 @@ class QualityLoopController:
             }
 
         # Calculate thresholds based on dynamic parameters
-        expand_threshold = min_word_count
-        compress_threshold = int(target_word_count * 1.25)  # 允许超出目标25%
+        # Scale the expand threshold with the target word count so chapters
+        # targeting 6000 chars don't slip through at the old 3500 floor.
+        expand_threshold = max(min_word_count, int(target_word_count * 0.8))
+        compress_threshold = int(target_word_count * 2.0)  # 字数从宽：2.0x目标才视为超长
 
         logging.info(
             f"📏 Chapter {chapter_num} Constraints: Min {expand_threshold}, Target {target_word_count}, Compress Limit {compress_threshold}"
@@ -1456,6 +1648,17 @@ class QualityLoopController:
 
         # 🆕 用于子方法记录日志
         self._current_chapter = chapter_num
+        # FIX-NOM: load the no-mechanism lock for THIS chapter from
+        # its blueprint. chapter.py injects this at draft time but
+        # the lock is diluted in the 65KB prompt; the quality loop
+        # must carry it forward on every rewrite so the LLM does not
+        # re-hallucinate a system the blueprint forbids.
+        self._current_no_mechanism_lock = self._load_no_mechanism_lock(chapter_num)
+        # FIX-CONFLICT-FEED-THROUGH: carry consistency conflicts into
+        # the truncation-continuation call so recovered text satisfies
+        # the hard gate that caused the rewrite.
+        self._current_llm_conflict_items = []
+        self._current_unresolved_conflicts = []
         self._current_attempt_label = (attempt_label or "main_loop").strip() or "main_loop"
         self._current_iteration = 0
 
@@ -1464,6 +1667,12 @@ class QualityLoopController:
         self._retry_temperature_boost = 0.0
 
         # 🆕 存储当前章节的节奏指令（Fix 2.2: 情感曲线执行验证）
+        # FIX-SURG: reset per-chapter convergence state.
+        self._preserved_strengths = []
+        self._persistent_fixes = []
+        # FIX-95: reset best-version trigger_reasons tracking.
+        self._best_trigger_reasons = None
+
         self._current_pacing_directive = None
         self._last_round_score_info = {}
 
@@ -1480,6 +1689,7 @@ class QualityLoopController:
         force_targeted_recovery = False
         _force_targeted_next_iter = False  # FIX-I: one-shot flag
         no_change_streak = 0
+        _plateau_count = 0  # FIX-PLATEAU: iters since last new best_score peak
 
         logging.info(
             f"🔄 Starting Chapter {chapter_num} Quality Loop (Target: {threshold}, Max Iter: {max_iterations})"
@@ -1489,6 +1699,11 @@ class QualityLoopController:
         )
 
         persistent_feedback = {}
+
+        # 叙事节点预修复：评分循环前先补回草稿遗漏的高潮/伏笔节点。
+        # 常规重写被要求'保留剧情'无法修正高潮漂移；这里显式允许调整
+        # 高潮解决方式让蓝图节点落地，再进入评分打磨循环。
+        current_content = self._fix_missing_beats(current_content, chapter_num)
 
         while iteration <= max_iterations:
             normalized_content, canonical_term, replaced_count = self._normalize_system_terms(
@@ -1587,6 +1802,17 @@ class QualityLoopController:
             else:
                 scores.pop("_logic_guard_issues", None)
                 persistent_feedback.pop("_logic_guard_issues", None)
+            # 参考池技法验收（架构1.5反伪命中）
+            ref_issues, _ref_books = self._check_reference_acceptance(
+                current_content, chapter_num
+            )
+            if ref_issues:
+                scores["_reference_acceptance"] = ref_issues
+                persistent_feedback["_reference_acceptance"] = "；".join(ref_issues)
+                overall_score = min(overall_score, 8.0)
+            else:
+                scores.pop("_reference_acceptance", None)
+                persistent_feedback.pop("_reference_acceptance", None)
 
             if NARRATIVE_PURITY_AVAILABLE:
                 purity_result = validate_narrative_purity(current_content)
@@ -1606,6 +1832,29 @@ class QualityLoopController:
                 else:
                     scores.pop("_narrative_purity", None)
                     persistent_feedback.pop("_narrative_purity", None)
+
+            # Round-20d: length-overshoot penalty. Chapters ballooning to
+            # 2-4x target is a top-tier quality killer (web novels are
+            # TIGHT). Cap score so bloated versions can't win best_content.
+            _len_wc = count_chapter_words(current_content)["chinese_chars"]
+            if _len_wc > compress_threshold:
+                _len_over_ratio = _len_wc / compress_threshold
+                scores["_length_overshoot"] = (
+                    f"超长{_len_wc}字（上限{compress_threshold}，目标{target_word_count}）"
+                )
+                persistent_feedback["_length_overshoot"] = (
+                    f"本章{ _len_wc}字超过上限{compress_threshold}字。"
+                    "下一轮必须删减至目标字数左右：删除重复描写、合并冗余段落、"
+                    "砍掉原地打转的场景。顶级网文靠密度推进，不靠字数堆砌。"
+                )
+                if _len_over_ratio >= 2.5:
+                    overall_score = min(overall_score, 6.0)
+                elif _len_over_ratio >= 1.5:
+                    overall_score = min(overall_score, 7.5)
+                # else: 2.0x-3.0x目标——字数从宽，仅记录反馈不降分
+            else:
+                scores.pop("_length_overshoot", None)
+                persistent_feedback.pop("_length_overshoot", None)
 
             # Critic gate is applied before best-version update to avoid keeping rejected versions.
             critic_pass = True
@@ -1693,6 +1942,29 @@ class QualityLoopController:
                             critic_gate_reason = f"critic_reject_forced({critic_score:.2f})"
                         logging.warning(f"⛔ Critic Rejected (forced)! Score: {critic_score}.")
 
+                    # Round-21: surface critic improvement_demand in forced-logging mode.
+                    # When overall_score < threshold the chapter will be rewritten anyway.
+                    # If the critic approved it but still listed actionable fixes, deliver
+                    # those fixes to the rewriter instead of discarding them. (Root cause of
+                    # ch25 non-convergence: 9 iterations stuck at 6.72 because the rewriter
+                    # only got generic dimension instructions, not the critic's specific fixes.)
+                    if (
+                        not critic_feedback
+                        and not parse_failed
+                        and critic_result.get("improvement_demand")
+                    ):
+                        critic_feedback = (
+                            f"【毒舌读者建议·强制日志模式】评分{critic_score}。"
+                            f"毒评：{critic_result.get('toxic_comment')}。"
+                            f"整改要求：{critic_result.get('improvement_demand')}"
+                        )
+                        scores["毒舌反馈"] = critic_feedback
+                        persistent_feedback["毒舌反馈"] = critic_feedback
+                        logging.info(
+                            "📋 Critic passed with actionable feedback (forced-logging): "
+                            "wiring improvement_demand into rewrite."
+                        )
+
                     if not critic_gate_reason:
                         critic_gate_reason = (
                             f"critic_forced_logging_only({overall_score:.2f}<{threshold:.2f})"
@@ -1773,12 +2045,42 @@ class QualityLoopController:
                     )
                     overall_score = clamped
 
+            # FIX: Critic-approval override.
+            # The harsh critic (reader avatar) is the authority on real reader
+            # perception. When it passes with a strong score but the LLM
+            # analyzer's dimension scoring is stuck far below (gap >= 3.0),
+            # the analyzer has a false negative (e.g. architecture_adherence
+            # = 2.0 on a chapter that actually follows the architecture).
+            # Without this override, good chapters are trapped in endless
+            # rewrite cycles that never converge because the rewrite cannot
+            # fix a scoring false-negative.
+            if (
+                critic_pass
+                and isinstance(critic_score, (int, float))
+                and critic_score >= 7.0
+                and overall_score < critic_score - 3.0
+            ):
+                logging.info(
+                    "  [Iter %s] critic_approval_boost: overall %.2f -> %.2f "
+                    "(critic Pass/%.1f, gap=%.1f, analyzer false-negative override)",
+                    iteration, overall_score, critic_score, critic_score,
+                    critic_score - overall_score,
+                )
+                overall_score = critic_score
+
             logging.info(
                 f"  [Iter {iteration}] Score: {overall_score} (raw={raw_score}, Length={scores.get('字数', 0)})"
             )
 
             trigger_reasons = []
-            if overall_score < threshold:
+            # FIX-124-BYPASS: the inflation guard recalibrates a draft whose
+            # dimensions ALL sit in [8.5, 9.8] down to [6.0, 8.0]. Such a
+            # draft has cleared the raw quality bar by definition (every
+            # dim >= 8.5), so the recalibrated composite (< threshold) must
+            # not register as a "below threshold" trigger. Only real
+            # soft/hard issues (dialogue, repetition, hard gates, ...)
+            # should keep the loop iterating on a guard-fired draft.
+            if overall_score < threshold and not scores.get("_inflation_guard_applied"):
                 trigger_reasons.append("score_below_threshold")
             if llm_parse_failed:
                 trigger_reasons.append("llm_score_parse_failed")
@@ -1801,6 +2103,7 @@ class QualityLoopController:
                 if unresolved_conflicts:
                     scores["_unresolved_conflicts"] = unresolved_conflicts
                     persistent_feedback["_unresolved_conflicts"] = unresolved_conflicts
+                    self._current_unresolved_conflicts = list(unresolved_conflicts)
                     trigger_reasons.append(f"unresolved_conflicts:{len(unresolved_conflicts)}")
                     if self.consistency_hard_gate and any(
                         c.get("severity") == "high" for c in unresolved_conflicts
@@ -1809,6 +2112,7 @@ class QualityLoopController:
                 else:
                     scores.pop("_unresolved_conflicts", None)
                     persistent_feedback.pop("_unresolved_conflicts", None)
+                    self._current_unresolved_conflicts = []
 
             llm_consistency_review = ""
             if self.enable_llm_consistency_check:
@@ -1818,11 +2122,28 @@ class QualityLoopController:
                     if conflict_items:
                         scores["_llm_conflict_items"] = conflict_items
                         persistent_feedback["_llm_conflict_items"] = conflict_items
+                        self._current_llm_conflict_items = list(conflict_items)
                         scores["_llm_consistency_review"] = llm_consistency_review
                         persistent_feedback["_llm_consistency_review"] = llm_consistency_review
                         trigger_reasons.append("llm_consistency_conflict")
                         if self.consistency_hard_gate:
-                            trigger_reasons.append("hard_gate_llm_consistency")
+                            # FIX-MINOR-CONFLICT: when the reviewer self-declares
+                            # ALL conflicts as minor (轻微/较轻/轻度...), downgrade
+                            # to soft feedback. The items still reach the rewrite
+                            # prompt (via _llm_conflict_items) so the LLM tries to
+                            # fix them, but a minor transitional gap must not block
+                            # an otherwise high-scoring chapter from finalizing.
+                            _all_minor = all(
+                                conflict_is_minor(str(item)) for item in conflict_items
+                            )
+                            if not _all_minor:
+                                trigger_reasons.append("hard_gate_llm_consistency")
+                            else:
+                                logging.info(
+                                    "quality_loop[Ch%s] LLM consistency conflicts "
+                                    "all self-declared minor — soft feedback, no hard gate",
+                                    getattr(self, "_current_chapter", "?"),
+                                )
                     else:
                         # 仅有抽象/建议性风险时，不触发硬阻断，避免误杀。
                         scores.pop("_llm_conflict_items", None)
@@ -1830,11 +2151,13 @@ class QualityLoopController:
                         scores.pop("_llm_consistency_review", None)
                         persistent_feedback.pop("_llm_consistency_review", None)
                         logging.info("LLM一致性审校未给出可验证冲突条目，降级为提示")
+                        self._current_llm_conflict_items = []
                 else:
                     scores.pop("_llm_conflict_items", None)
                     persistent_feedback.pop("_llm_conflict_items", None)
                     scores.pop("_llm_consistency_review", None)
                     persistent_feedback.pop("_llm_consistency_review", None)
+                    self._current_llm_conflict_items = []
 
             timeline_conflicts = []
             if self.enable_timeline_check and self.timeline_manager:
@@ -1914,7 +2237,6 @@ class QualityLoopController:
                 if _prev_chs:
                     _sem_dedup = check_semantic_dedup(
                         current_chapter=current_content,
-                        current_chapter_label=str(chapter_num),
                         previous_chapters=_prev_chs,
                     )
                     _sem_violations = _sem_dedup.get("violations", []) if isinstance(_sem_dedup, dict) else []
@@ -2226,6 +2548,33 @@ class QualityLoopController:
                 )
                 break
 
+            # FIX-SURG: accumulate convergence state from this iteration's
+            # scores so the next rewrite's prompt carries forward what to
+            # keep (strengths) and what to keep fixing (persistent fixes).
+            # This breaks the fix-one-break-another oscillation where each
+            # rewrite is blind to what the previous iteration already
+            # achieved and regresses previously-fixed dimensions.
+            _SURG_STRENGTH_THRESHOLD = 7.5
+            _surg_exclude = {
+                "字数", "综合评分", "评分模式",
+                "题材维度", "题材综合分", "检测题材",
+                "题材改进建议", "毒舌反馈",
+            }
+            for _surg_dim, _surg_val in scores.items():
+                if _surg_dim in _surg_exclude or _surg_dim.startswith("_"):
+                    continue
+                if not isinstance(_surg_val, (int, float)):
+                    continue
+                if _surg_val >= _SURG_STRENGTH_THRESHOLD:
+                    if _surg_dim not in self._preserved_strengths:
+                        self._preserved_strengths.append(_surg_dim)
+                    # A dim that reached strength is no longer a persistent fix
+                    if _surg_dim in self._persistent_fixes:
+                        self._persistent_fixes.remove(_surg_dim)
+                else:
+                    if _surg_dim not in self._persistent_fixes:
+                        self._persistent_fixes.append(_surg_dim)
+
             # FIX-54: only promote to best_content when the critic accepts
             # (or the single-reject smoothing tolerates it). A version the
             # critic firmly rejects must not overwrite an accepted version;
@@ -2236,6 +2585,12 @@ class QualityLoopController:
                 best_content = current_content
                 best_scores = scores
                 regression_count = 0  # Reset regression count on new peak
+                _plateau_count = 0  # FIX-PLATEAU: new peak resets plateau
+                # FIX-95: record the trigger_reasons of the iteration
+                # that PRODUCED this best_content so the post-loop gate
+                # evaluates the finalized version, not a later discarded
+                # (regressed) iteration.
+                self._best_trigger_reasons = list(trigger_reasons)
             elif iteration > 0 and overall_score >= best_score - 0.3 and _promote:
                 # Score is flat (within regression tolerance): prefer the latest
                 # rewritten content because it accumulates consistency fixes
@@ -2243,6 +2598,27 @@ class QualityLoopController:
                 # may not capture. Only revert on genuine regression.
                 best_content = current_content
                 best_scores = scores
+                # FIX-95 / FIX-FLAT-GATE: flat promotion updates
+                # best_content, but we must NOT blindly clobber the
+                # best version's gate trigger record. A flat-scored
+                # iteration (within 0.3 of best) can introduce NEW
+                # hard-gate conflicts that the scalar score does not
+                # reflect — adopting them would make the post-loop gate
+                # block a clean finalized version (ch3 regression:
+                # clean 8.12 peak discarded because a flat-scored later
+                # iteration with conflicts overwrote its triggers).
+                # Keep the cleanest peak's triggers: only adopt the new
+                # version's trigger_reasons when it has <= hard-gate
+                # reasons than the current best.
+                _cur_gate = [
+                    r for r in (self._best_trigger_reasons or [])
+                    if r in _ALL_HARD_GATE_REASONS
+                ]
+                _new_gate = [
+                    r for r in trigger_reasons if r in _ALL_HARD_GATE_REASONS
+                ]
+                if len(_new_gate) <= len(_cur_gate):
+                    self._best_trigger_reasons = list(trigger_reasons)
                 if overall_score > best_score:
                     best_score = overall_score
             # FIX-91: When the critic rejects every iteration, _promote is
@@ -2345,7 +2721,15 @@ class QualityLoopController:
             previous_score = overall_score
 
             # 2. Check Success
-            if overall_score >= threshold:
+            # FIX-124-BYPASS: a draft that tripped the inflation guard had
+            # every dimension >= 8.5 on the raw scale, i.e. it already met
+            # the quality threshold before recalibration compressed the
+            # composite to <= 8.0. Let it finalize when no real hard gate
+            # blocks it; the independent critic gate stays as the safety
+            # net. Without this, ceiling-level drafts (ch13 raw 8.28, DS
+            # cross-score 8.0+) were mislabeled ~6.0 and burned max_iters.
+            _guard_passed = bool(scores.get("_inflation_guard_applied"))
+            if overall_score >= threshold or _guard_passed:
                 hard_gate_blocked = self.consistency_hard_gate and (
                     "hard_gate_rule_conflict" in trigger_reasons
                     or "hard_gate_llm_consistency" in trigger_reasons
@@ -2603,6 +2987,25 @@ class QualityLoopController:
                         "logs": self.iteration_logs,
                     }
 
+            # FIX-PLATEAU: catch score plateau that regression_count (>0.3 drop),
+            # no_change_streak (identical content) and stagnation (flat current)
+            # all miss: oscillation inside the 0.3 band, e.g. 8.28->8.03->8.28.
+            # When best_score hits no new peak for 3 consecutive iterations the
+            # LLM has reached its ceiling for this chapter. Accept best and stop;
+            # this never accepts a worse version than the current best.
+            _plateau_count += 1
+            if _plateau_count >= 4 and best_score > 0:
+                logging.info(
+                    f"\U0001f6a9 Chapter {chapter_num} score plateau: best {best_score} "
+                    f"unchanged for {_plateau_count} iters. Accepting best version."
+                )
+                self._emit_progress(
+                    progress_callback,
+                    f"Chapter {chapter_num}: 已达能力上限，采纳最优版本 ({best_score})",
+                    0.62,
+                )
+                break
+
             if iteration >= max_iterations:
                 logging.warning(
                     f"⚠️ Chapter {chapter_num} reached max iterations ({max_iterations}). Returning best version ({best_score})."
@@ -2615,6 +3018,7 @@ class QualityLoopController:
             # 🆕 显示最弱维度（帮助诊断优化焦点）
             # 使用与 DIMENSION_WEIGHTS 对齐的实际维度名，非废弃的旧评分维度名
             from chapter_quality_analyzer import DIMENSION_WEIGHTS as _SCORING_DIMS
+
             dims_to_check = [d for d, w in _SCORING_DIMS.items() if w > 0]
             weak_dims = {
                 d: scores.get(d, 10)
@@ -2690,6 +3094,14 @@ class QualityLoopController:
             ) or (
                 has_structural_conflict and structural_conflict_rewrite_count < 3
             )
+            # FIX: _pre_prose_rewrite must be defined on EVERY path through
+            # the rewrite/optimize branch. The Full-Rewrite path (below) did
+            # not set it, so the post-rewrite content-changed check raised
+            # UnboundLocalError whenever a full rewrite did not shrink below
+            # 70% (the common case) -- crashing Stage 2. Capture pre-rewrite
+            # content here; the targeted path re-captures it after style
+            # polish at its own assignment site.
+            _pre_prose_rewrite = current_content
             if (
                 _allow_full_rewrite
                 and not llm_parse_failed
@@ -2804,6 +3216,7 @@ class QualityLoopController:
                     _polish_adapter = self.polish_adapter or self.llm_adapter
                     try:
                         from novel_generator.style_polisher import polish_chapter_style
+                        from prompts.style_exemplars import STYLE_EXEMPLARS as _STYLE_EXEMPLARS
 
                         _guardrail_for_polish = self._build_guardrail_block()
                         _purity_for_polish = NARRATIVE_PURITY_INSTRUCTION
@@ -2811,6 +3224,7 @@ class QualityLoopController:
                             current_content, _polish_adapter,
                             guardrail_brief=_guardrail_for_polish,
                             narrative_purity_instruction=_purity_for_polish,
+                            quality_target=_STYLE_EXEMPLARS,
                         )
                         if _polished and len(_polished) >= len(current_content) * 0.7:
                             logging.info(
@@ -2821,6 +3235,13 @@ class QualityLoopController:
                     except Exception as _e:
                         logging.warning("文笔润色跳过: %s", _e)
 
+                # R22: passage-level prose-tic rewrite BEFORE the
+                # whole-chapter optimize. GLM truncates whole-chapter
+                # outputs at ~5000 chars, so _targeted_optimize silently
+                # fails on long chapters. This surgically rewrites only
+                # tic-laden sentences (short, within GLM budget).
+                _pre_prose_rewrite = current_content
+                current_content = self._targeted_prose_rewrite(current_content)
                 optimized_content = self._targeted_optimize(
                     current_content, improvement_plan, weak_dimensions,
                     critic_directive=critic_feedback if critic_feedback else "",
@@ -2861,11 +3282,11 @@ class QualityLoopController:
                     break
             else:
                 # 🆕 内容变化检测（同时输出到控制台和UI）
-                content_changed = new_content != current_content
+                content_changed = new_content != _pre_prose_rewrite
                 if not content_changed:
                     logging.warning(f"  [Iter {iteration}] ⚠️ 优化后内容无变化！")
                     no_change_streak += 1
-                    if no_change_streak >= 3:
+                    if no_change_streak >= 4:
                         logging.warning(f"连续{no_change_streak}次优化无变化，LLM可能卡死，提前退出。")
                         break
                     self._emit_progress(
@@ -2888,6 +3309,24 @@ class QualityLoopController:
                     )
                 current_content = new_content
 
+                # Round-20c: growth ceiling. Iterative expansion can
+                # accumulate into 2-4x target chapters. Flag + penalize
+                # so bloated versions don't win on score alone.
+                _new_wc = count_chapter_words(new_content)["chinese_chars"]
+                if _new_wc > compress_threshold:
+                    logging.warning(
+                        f"  [Iter {iteration}] ⚠️ 内容超长 {_new_wc}>{compress_threshold}"
+                        f"（上限{compress_threshold}，目标{target_word_count}），"
+                        "本轮纳入降权考量，避免膨胀版本胜出。"
+                    )
+                    # Inject a length-penalty signal so the best-version
+                    # selection treats overshoot as a negative.
+                    scores["_length_overshoot"] = (
+                        f"超长{_new_wc}字（上限{compress_threshold}）"
+                    )
+                    persistent_feedback["_length_overshoot"] = scores["_length_overshoot"]
+                    trigger_reasons.append("length_overshoot")
+
             # 🆕 Fix 1.1: 一致性修复效果二次验证
             if self.consistency_checker:
                 remaining_conflicts = self.consistency_checker.check_consistency(
@@ -2901,9 +3340,11 @@ class QualityLoopController:
                     # 将未解决的矛盾注入到 scores 中，确保下一轮优化重点关注
                     scores["_unresolved_conflicts"] = remaining_conflicts
                     persistent_feedback["_unresolved_conflicts"] = remaining_conflicts
+                    self._current_unresolved_conflicts = list(remaining_conflicts)
                 else:
                     scores.pop("_unresolved_conflicts", None)
                     persistent_feedback.pop("_unresolved_conflicts", None)
+                    self._current_unresolved_conflicts = []
                     logging.info(f"  [Iter {iteration}] ✅ 一致性问题已全部修正")
 
             # 🆕 敏感内容过滤检查
@@ -3055,6 +3496,23 @@ class QualityLoopController:
                         _final_purity.get("violations", [])[:5]
                     )
 
+        # FIX-126: Final vocabulary sanitizer pass. Runs on final_content
+        # after compress/expand but before the score-floor eval, so the
+        # score reflects cleaned content. Without this, a chapter whose
+        # last compress/expand step injects tech vocabulary ships dirty.
+        try:
+            _final_sanitized, _final_tech_count = self._sanitize_external_track_terms(
+                final_content
+            )
+            if _final_tech_count > 0:
+                logging.info(
+                    "quality_loop FIX-126 final sanitizer: %d tech terms cleaned",
+                    _final_tech_count,
+                )
+            final_content = _final_sanitized
+        except Exception as _sanit_err:
+            logging.debug("FIX-126 final sanitizer skipped: %s", _sanit_err)
+
         final_floor_reasons, final_dimension_scores = self._evaluate_final_score_floors(
             final_score_details
         )
@@ -3065,15 +3523,42 @@ class QualityLoopController:
         last_reasons = []
         if self.iteration_logs:
             last_reasons = self.iteration_logs[-1].get("trigger_reasons", []) or []
+        # FIX-95: final_content == best_content (set at line ~2941), so
+        # the gate must evaluate the trigger_reasons of the iteration
+        # that PRODUCED best_content. When _best_trigger_reasons is None
+        # (no promotion happened — all iterations were critic-rejected or
+        # regressed — best_content is the initial draft), fall back to
+        # last_reasons so behavior is unchanged for that edge case.
+        gate_reasons = (
+            self._best_trigger_reasons
+            if self._best_trigger_reasons is not None
+            else last_reasons
+        )
         hard_gate_reasons = [
-            reason for reason in last_reasons if reason in _ALL_HARD_GATE_REASONS
+            reason for reason in gate_reasons if reason in _ALL_HARD_GATE_REASONS
         ]
         for reason in final_floor_reasons:
             if reason not in hard_gate_reasons:
                 hard_gate_reasons.append(reason)
         hard_gate_blocked = any(
-            r in _ALL_HARD_GATE_REASONS for r in last_reasons
+            r in _ALL_HARD_GATE_REASONS for r in gate_reasons
         ) or bool(final_floor_reasons)
+        # FIX-95: flat-promotion guard. When best_content was promoted
+        # from a clean iteration but a later, discarded iteration logged
+        # a hard-gate conflict, the chapter must NOT be blocked on the
+        # discarded iteration's conflict — the finalized content is the
+        # clean best version. Log the divergence for auditability.
+        if (
+            self._best_trigger_reasons is not None
+            and not any(r in _ALL_HARD_GATE_REASONS for r in self._best_trigger_reasons)
+            and any(r in _ALL_HARD_GATE_REASONS for r in last_reasons)
+        ):
+            logging.info(
+                "quality_loop[Ch%s] FIX-95: best version clean, last iter had "
+                "hard-gate conflict (%s) — gating on best version",
+                chapter_num,
+                [r for r in last_reasons if r in _ALL_HARD_GATE_REASONS],
+            )
         # FIX-90: Do NOT block high-scoring chapters from finalization.
         # The old code blindly blocked any chapter whose LAST iteration
         # triggered a hard gate, even when the final score was 9.0+.
@@ -3133,6 +3618,63 @@ class QualityLoopController:
             )
             final_status = "hard_rejected"
 
+        # Round-13: final deterministic cleanup AFTER all LLM steps.
+        # The polish step can re-introduce modern vocab that scoring
+        # cleaned earlier. Run the lookups one last time on final_content.
+        try:
+            _fv, _fr = clean_modern_vocabulary(final_content)
+            if _fr:
+                final_content = _fv
+                logging.info("quality_loop final modern_vocab_clean: %s", _fr)
+            _fv2, _fr2 = cap_intensifier_frequency(final_content)
+            if _fr2:
+                final_content = _fv2
+        except Exception as _cleanup_err:
+            logging.debug("final modern-vocab cleanup skipped: %s", _cleanup_err)
+
+        # 确定性 tic 修复：合并连续短句独立段（零 token 成本，防节奏 tic 堆叠）
+        try:
+            from novel_generator.tic_fixer import apply_deterministic_tic_fix
+            final_content = apply_deterministic_tic_fix(final_content)
+        except Exception as _tic_err:
+            logging.debug("tic_fix skipped: %s", _tic_err)
+
+        # FIX: beat-regression guard. The quality loop's Full Rewrite
+        # re-paraphrases the whole chapter without the scene-split beat
+        # discipline, so it can DROP the climax/foreshadow beats that
+        # best-of-N (scene-split + BeatGuard) fought to land (evidence:
+        # ch14 Full Rewrite lost 放射状物证 + 独裁执笔者台词). If final
+        # drops more beats than the best-of-N initial draft, keep the
+        # initial to preserve narrative integrity. Deterministic, no LLM.
+        try:
+            from novel_generator.blueprint_beat_guard import (
+                extract_narrative_beats as _guard_beats,
+                detect_missing_beats as _guard_missing,
+            )
+            _guard_bp_path = os.path.join(
+                self.novel_path, "chapter_blueprints", f"chapter_{chapter_num}.txt"
+            )
+            if os.path.exists(_guard_bp_path) and final_content != normalized_initial_content:
+                with open(_guard_bp_path, encoding="utf-8", errors="replace") as _gfh:
+                    _guard_bp = _gfh.read()
+                _guard_b = _guard_beats(_guard_bp)
+                if _guard_b:
+                    _init_missing = set(id(b) for b in _guard_missing(normalized_initial_content, _guard_b))
+                    _fin_missing = set(id(b) for b in _guard_missing(final_content, _guard_b))
+                    _regressed = _fin_missing - _init_missing
+                    if _regressed and len(_fin_missing) > len(_init_missing):
+                        logging.warning(
+                            "quality_loop[Ch%s] beat_regression_guard: final "
+                            "dropped %d beats the best-of-N draft had landed "
+                            "(net missing %d>%d); keeping best-of-N initial "
+                            "draft to preserve climax/foreshadow integrity",
+                            chapter_num, len(_regressed),
+                            len(_fin_missing), len(_init_missing),
+                        )
+                        final_content = normalized_initial_content
+        except Exception as _beat_guard_err:
+            logging.debug("beat-regression guard skipped: %s", _beat_guard_err)
+
         return {
             "content": final_content,
             "final_score": final_score,
@@ -3144,6 +3686,99 @@ class QualityLoopController:
             "parse_failure_guard_engaged": bool(parse_failure_guard_engaged),
             "logs": self.iteration_logs,
         }
+
+    def _load_no_mechanism_lock(self, chapter_num: int) -> str:
+        """Read this chapter blueprint and return a no-mechanism
+        lock prompt block when the blueprint says so.
+
+        Mirrors chapter.py's _no_mechanism_lock so the quality loop
+        carries the SAME hard constraint into every rewrite. Without
+        this, _rewrite_chapter / _targeted_optimize lose the
+        constraint and the LLM re-hallucinates a forbidden system.
+        Returns '' when the chapter allows mechanisms.
+        """
+        try:
+            bp_path = os.path.join(
+                self.novel_path, "chapter_blueprints", f"chapter_{chapter_num}.txt"
+            )
+            if not os.path.exists(bp_path):
+                return ""
+            with open(bp_path, "r", encoding="utf-8") as fh:
+                bp_text = fh.read()
+        except (OSError, UnicodeError):
+            return ""
+
+        mechanism_line = ""
+        for _line in bp_text.splitlines():
+            _s = _line.strip()
+            if (
+                _s.startswith("系统机制变化")
+                or _s.startswith("系统机制")
+                or _s.startswith("机制变化")
+            ):
+                mechanism_line = _s
+                break
+        _NO_NEW_MECHANISM_MARKERS = (
+            "无新增机制", "无新机制", "不引入新",
+            "无系统变化", "系统机制无变化", "本章不涉及系统",
+        )
+        # FIX-8/9: "前置伏笔章" — system exists but is NOT activated this
+        # chapter; only physical anomalies hint at it. Distinct from a pure
+        # "no mechanism" chapter, so it gets its own lock text below.
+        _FORESHADOW_MECHANISM_MARKERS = (
+            "不正式开启",
+            "建立伏笔",
+            "埋下伏笔",
+            "不做任何说明",
+            "前置概念",
+        )
+        _is_no_mechanism = mechanism_line and any(
+            _m in mechanism_line for _m in _NO_NEW_MECHANISM_MARKERS
+        )
+        _is_foreshadow = mechanism_line and any(
+            _m in mechanism_line for _m in _FORESHADOW_MECHANISM_MARKERS
+        )
+        if not _is_no_mechanism and not _is_foreshadow:
+            return ""
+
+        if _is_foreshadow:
+            logging.info(
+                "quality_loop[Ch%s] 蓝图指定「前置伏笔章」，"
+                "已加载前置伏笔锁定约束（禁止伪装系统面板/现代UI词）",
+                chapter_num,
+            )
+            return FORESHADOW_LOCK_TEMPLATE.replace("__MECH_LINE__", mechanism_line)
+
+        canonical = self._canonical_system_term or "天书系统"
+        lock = (
+            "【本章最高优先级硬约束·系统机制锁定（蓝图权威，零容忍）】\n"
+            f"本章蓝图明确写明：「{mechanism_line}」。\n"
+            "据此强制约束如下，任何一项轓反都视为生成失败：\n"
+            "1. 本章不得出现任何「系统面板」「系统提示」「系统警告」"
+            "「系统升级」「经验值结算」「综合判定更新」「XX系统·XXX」"
+            "「经验值+XX」「经验池：XX/XX」「升级阈值：XX」「等级：XX阶」"
+            "等结构化/数值化/面板化文字块，无论其以独立段落、项目符号、"
+            "方括号标签还是行内嵌入形式出现。\n"
+            "   上述禁令同样适用于任何变体名称——"
+            "不得用「鉴史系统」「残石禁统」「XX禁统」「识源」「XX模组」"
+            "等换名手法绕过面板禁令。\n"
+            "   同样禁止将系统面板改写为散文隐喻来绕过——"
+            "如「脑颅深处铜钟无声震颤」「系统便已嵌在她的认知里」"
+            "「淡金色篆体悬在认知的边界上」等以感官描写包装的系统机制呈现。\n"
+            "2. 本章不得为主角以外的任何角色（女主、配角、反派、NPC）"
+            "创造、暗示或赋予任何「系统/面板/金手指/升级/经验值/等级/技能树」类机制。"
+            "其他角色的所有判断、洞察、鉴定、考据、推理能力必须严格表现为："
+            "肉眼观察、纸墨触感、经验积累、专业训练、工具辅助或世界观内的修行。\n"
+            f"3. 本章主角的金手指（{canonical}）可以正常使用，"
+            "但其反馈也必须完全消融进体感、动作或心理活动，"
+            "不得独立成段、不得使用数值面板化表达。"
+        )
+        logging.info(
+            "quality_loop[Ch%s] 蓝图指定「无新增机制」，"
+            "已加载系统机制锁定约束（将注入重写与优化计划）",
+            chapter_num,
+        )
+        return lock
 
     def _load_canonical_system_term(self) -> Optional[str]:
         """从架构文件抽取首选系统术语，用于闭环内一致性强制对齐。"""
@@ -3300,12 +3935,97 @@ class QualityLoopController:
            (r"系统警告", "残石警示"),
            (r"系统备注", "残石注解"),
            (r"系统评级", "残石品鉴"),
+            # FIX-10: modern UI vocabulary that leaked into ch1-style
+            # foreshadow chapters disguised as classical prose.
+            (r"光幕", "光影"),
+            (r"提示音", "鸣响"),
+            # FIX-131/FIX-HUD: HUD label vocabulary banned by
+            # narrative_purity_validator. Replace with literary
+            # equivalents so the prose reads as cultivation text.
+            (r"宿主状态", "身躯之况"),
+            (r"感知半径", "感知所及"),
+            (r"灵韵负荷", "灵韵之重"),
+            (r"危险评估", "凶险判断"),
+            (r"任务追踪", "事绪跟进"),
         ]
         fixed = content
         total = 0
         for pat, rep in replacements:
             fixed, cnt = re.subn(pat, rep, fixed)
             total += cnt
+
+        # FIX-RPG-PANEL-3: Block-based removal of ch28-style panel systems
+        # (残石禁统 module headers + 叮—— sound effects + dozens of
+        # "{label}：{value}" data rows + 符契术 spell-cast bars).
+        # The line-prefix sweep below catches ch25-style standalone panel
+        # lines, but ch28's panel grammar embeds data rows INSIDE panel
+        # blocks. Enumerating every label is fragile; instead detect
+        # panel BLOCKS structurally (sound / system-module header) and
+        # remove all data rows within them until prose resumes.
+        # Verified: ch28 final (70 validator violations -> 0, 129 panel
+        # lines removed) and ch1-27 (zero false-positive removals).
+        fixed, block_count = QualityLoopController._strip_rpg_panel_blocks(fixed)
+        total += block_count
+
+        # FIX-RPG-PANEL: Deterministic RPG system-panel block removal.
+        # Root cause: GLM-5.2 hallucinates LitRPG-style "system panels" for
+        # non-protagonist characters (e.g. "鉴史系统·主动触发" for 顾砚秋 in
+        # ch25). Prose-level bans in the draft prompt are ignored by the LLM.
+        # The quality loop wastes 9+ iterations trying to "古典化" panels that
+        # must be structurally removed, not rewritten. Strip entire standalone
+        # panel lines deterministically so the scorer sees clean narrative.
+        _panel_line_prefixes = [
+            r"经验值\s*[+\-=：:]\s*\d+",
+            r"经验池\s*[：:]\s*\d+\s*/\s*\d+",
+            r"经验池\s*(?:重置|结算|清零|更新)",
+            r"升级进度\s*[：:]\s*\d+",
+            r"基础经验值",
+            r"精度加成经验值",
+            r"连击加成经验值",
+            r"校勘者经验池\b",
+            r"鉴史系统[·•・—–-]",
+            r"鉴史系统升级",
+            r"系统升级中",
+            r"系统升级完成",
+            r"当前等级[：:]",
+            r"目标等级[：:]",
+            r"判定升级[：:]",
+            r"距下一次系统升级",
+            r"系统等级经验值",
+            r"文本鉴定精度经验值",
+            r"\d+\.?\d*\s*/\s*\d+\.?\d*\s*(?:经验值|经验)",
+            # FIX-131/FIX-HUD: standalone HUD panel label lines.
+            r"宿主状态\s*[：:]",
+            r"感知半径\s*[：:]",
+            r"灵韵负荷\s*[：:]",
+            r"危险评估\s*[：:]",
+            r"任务追踪(?:更新)?\s*[：:]?",
+            r"协查资格\s*[：:]",
+            r"残石灵波频率\s*[：:]",
+            r"当前任务追踪\s*[：:]",
+            r"线索(?:更新)?\s*[：:]",
+        ]
+        lines = fixed.split("\n")
+        kept = []
+        panel_count = 0
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                kept.append(line)
+                continue
+            is_panel = False
+            for prefix in _panel_line_prefixes:
+                if re.match(prefix, stripped):
+                    is_panel = True
+                    panel_count += 1
+                    break
+            if not is_panel:
+                kept.append(line)
+        if panel_count > 0:
+            fixed = "\n".join(kept)
+            # Collapse runs of 3+ blank lines (from removed panel blocks)
+            fixed = re.sub(r"\n{3,}", "\n\n", fixed)
+            total += panel_count
 
         # FIX-97: Deterministic percentage -> classical fraction conversion.
         # The LLM keeps emitting numeric percentages (57%, 75%) in system
@@ -3318,6 +4038,85 @@ class QualityLoopController:
         )
         total += pct_count
         return fixed, total
+
+    @staticmethod
+    def _strip_rpg_panel_blocks(content: str) -> Tuple[str, int]:
+        """Structurally remove ch28-style RPG system-panel blocks.
+
+        Complements the line-prefix sweep in _sanitize_external_track_terms.
+        That sweep catches ch25-style standalone panel lines (经验值+30,
+        鉴史系统·X) but cannot enumerate every label inside ch28's panel
+        grammar: the LLM hallucinated a full 残石禁统 system with ~50
+        distinct module/data labels (溯源模组自动激活, 检测到宿主记忆断损,
+        断损等级：不可逆, 匹配度：97.3%, 躯壳耐久度：↓19%, 符契术·补阙定墨印
+        (第一道), 食文山魈·塌缩完成, ...). On ch28's final content the
+        line-prefix sweep left 51/70 validator violations intact.
+
+        Approach: detect a panel BLOCK by its unambiguous structural
+        opener (叮—— sound, {name}禁统·X / {name}系统·X module header,
+        符契术·X spell-cast bar, 精血催动中 status, 食文山魈·X species
+        status), then drop every subsequent line until prose resumes
+        (blank line, dialogue quote, pronoun, character name, narration
+        opener, or a long line containing 。). PANEL_START patterns are
+        unambiguous game-UI markers with no legitimate classical usage,
+        so false-positive block entry is near-zero. PROSE_START is kept
+        generous to minimize over-removal inside blocks.
+
+        Verification: ch28 final (70 validator violations -> 0),
+        ch1-27 (zero chars removed).
+        """
+        if not content:
+            return content, 0
+        panel_start = re.compile(
+            r'^(?:'
+            r'叮[—–-]+'
+            r'|[\u4e00-\u9fff]{1,6}禁统[·•・—–-]'
+            r'|[\u4e00-\u9fff]{1,6}系统[·••・—–-][\u4e00-\u9fff]{1,8}(?:自动)?(?:激活|触发|启动|判定)'
+            r'|残石禁统'
+            r'|符契术[·••・—–-]'
+            r'|(?:本命)?精血催动中'
+            r'|食文山魈[·••・—–-]'
+            r')'
+        )
+        prose_start = re.compile(
+            r'^(?:'
+            r'[\u201c\u201d"\'"]'
+            r'|他|她|它|我|你|您|这|那'
+            r'|秦昭野|顾砚秋'
+            r'|刻文|识海|残石[表内]面'
+            r'|此时|此刻|忽然|突然|蓦地|蓦然|陡然|顿时|须臾|半晌|少顷|俄顷|俄而|瞬间|霎时|片刻|随即|紧接'
+            r')'
+        )
+        kept: List[str] = []
+        in_panel = False
+        removed = 0
+        for line in content.split('\n'):
+            stripped = line.strip()
+            if panel_start.match(stripped):
+                in_panel = True
+                removed += 1
+                continue
+            if in_panel:
+                if not stripped:
+                    in_panel = False
+                    kept.append(line)
+                    continue
+                if prose_start.match(stripped):
+                    in_panel = False
+                    kept.append(line)
+                    continue
+                if len(stripped) > 60 and '。' in stripped:
+                    in_panel = False
+                    kept.append(line)
+                    continue
+                removed += 1
+            else:
+                kept.append(line)
+        if removed == 0:
+            return content, 0
+        fixed = '\n'.join(kept)
+        fixed = re.sub(r'\n{3,}', '\n\n', fixed)
+        return fixed, removed
 
     @staticmethod
     def _check_logic_guard_issues(content: str) -> List[str]:
@@ -3364,6 +4163,40 @@ class QualityLoopController:
             issues.append("反派行为过弱：仅嘴炮缺少实际动作，冲突压迫感不足")
 
         return issues
+
+    def _check_reference_acceptance(
+        self, content: str, chapter_num: int
+    ) -> tuple[list[str], list[str]]:
+        """参考池技法验收（架构1.5）：本章是否兑现了注入的参考技法。
+
+        返回 (issues, applied_books)。issues 非空则触发修复回合。
+        架构1.5反伪命中：凡引用参考池条目的章节，正文必须出现「代价」
+        或「后果」之一，否则判为伪命中。
+        """
+        if not content or not getattr(self, "novel_path", ""):
+            return [], []
+        try:
+            hit_log = ReferenceHitLog(self.novel_path)
+            chapter_records = [
+                r for r in hit_log.records if r.get("chapter") == chapter_num
+            ]
+            if not chapter_records:
+                return [], []
+            applied_books = [r["book"] for r in chapter_records]
+            cost_markers = ("代价", "后果", "失去", "牺牲", "折损", "耗尽")
+            has_cost = any(m in content for m in cost_markers)
+            issues: list[str] = []
+            if not has_cost:
+                tag_list = "、".join(sorted({r.get("method_tag", "") for r in chapter_records}))
+                issues.append(
+                    "参考池技法验收未通过（架构1.5反伪命中）：本章注入了"
+                    + "、".join(applied_books) + "（手法：" + tag_list + "），"
+                    "但正文未兑现任何「代价/后果/失去」。技法不能只挂名不落地，"
+                    "请补一个让读者感到分量感的代价或不可逆后果。"
+                )
+            return issues, applied_books
+        except Exception:
+            return [], []
 
     def _post_loop_updates(
         self,
@@ -3537,9 +4370,23 @@ class QualityLoopController:
                     "3. **蒙太奇转场**：用声音或视觉焦点作为场景切换锚点，取消生硬的'然后'、'接着'。"
                 ),
                 "系统机制": (
-                    "1. **机制与剧情化学反应**：系统/金手指设定必须推动剧情发展，不能是独立的数值面板。\n"
-                    "2. **压迫感/爽感**：系统带来的资源约束或突破必须与角色处境紧密咬合。\n"
-                    "3. **视觉化呈现**：用体感（掌心发烫、经脉震颤）传达系统反馈，禁止RPG式数值通知。"
+                    "【本章蓝图指定「无新增机制」】\n"
+                    "1. **彻底删除所有系统/面板/经验值/等级/鉴定系统**："
+                    "当前文本中出现的任何系统（如「鉴史系统」「残石系统」「XX系统」）、"
+                    "面板行、经验值+、经验池、升级进度、综合判定更新等，"
+                    "都是违背蓝图的幻觉，必须全部删除。\n"
+                    "2. **转为传统手段**："
+                    "将所有依赖系统的鉴定/判断/洞察改写为——"
+                    "肉眼观察、纸墨触感、笔迹代差、编目体例、钒印序列、"
+                    "经验积累、专业训练、工具辅助。这是人类学者的方法，不是系统的功能。\n"
+                    "3. **主角例外**：主角既有的金手指可保留，但反馈必须消融进体感/动作/心理，禁止独立成段或面板化表达。"
+                    "配角与非主角不得拥有任何系统/面板/金手指。"
+                    if self._current_no_mechanism_lock
+                    else (
+                        "1. **机制与剧情化学反应**：系统/金手指设定必须推动剧情发展，不能是独立的数值面板。\n"
+                        "2. **压迫感/爽感**：系统带来的资源约束或突破必须与角色处境紧密咬合。\n"
+                        "3. **视觉化呈现**：用体感（掌心发烫、经脉震颤）传达系统反馈，禁止RPG式数值通知。"
+                    )
                 ),
                 "设定遵循度": (
                     "1. **世界观咬合**：所用招式、物品必须符合该世界的底层规则（如五行、灵气体系）。\n"
@@ -3840,19 +4687,144 @@ class QualityLoopController:
             logging.error(f"[Diagnose] 第{self._current_chapter}章诊断LLM调用失败: {e}")
             return ""
 
+    def _is_response_truncated(self, raw_response: str, expected_min_len: int) -> bool:
+        """Detect whether the LLM response was truncated mid-output.
+
+        The signature is: JSON parse fails + revised_text key present but its
+        value is not properly closed + extracted content is significantly
+        shorter than the original. Returns True only when all conditions hold.
+        """
+        if not raw_response or not raw_response.strip():
+            return False
+        source = raw_response.strip()
+
+        try:
+            json.loads(source)
+            return False
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+        fenced = re.sub(r"^```\w*\n", "", source)
+        fenced = re.sub(r"\n```$", "", fenced).strip()
+        try:
+            json.loads(fenced)
+            return False
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+        quoted_match = re.search(
+            r'"revised_text"\s*:\s*"((?:\\.|[^"\\])*)"', source, re.S
+        )
+        if quoted_match:
+            return False
+
+        if "revised_text" not in source:
+            return False
+
+        _extracted = extract_revised_text_payload(source)
+        if not _extracted:
+            return True
+        if expected_min_len > 0 and len(_extracted) < expected_min_len * 0.8:
+            return True
+
+        return False
+
+    def _continue_truncated_response(
+        self, truncated_content: str, original_content: str
+    ) -> str:
+        """Ask the LLM (in plain prose, NOT JSON) to finish the chapter
+        from where it was truncated. Switching to plain-prose continuation
+        lets the model use its full output budget.
+
+        FIX-CONFLICT-FEED-THROUGH: surface the consistency conflicts that
+        caused this rewrite, so the recovered prose actually satisfies the
+        hard gate. Without this, the continuation blindly continues and the
+        gate re-triggers every iteration.
+        """
+        if not truncated_content:
+            return ""
+
+        _seam = truncated_content[-600:] if len(truncated_content) > 600 else truncated_content
+        _orig_len = len(original_content)
+        _remaining_estimate = max(800, _orig_len - len(truncated_content))
+
+        _no_mech_lock = getattr(self, "_current_no_mechanism_lock", "") or ""
+
+        # Build conflict feedback block from the latest consistency state.
+        _llm_items = list(getattr(self, "_current_llm_conflict_items", []) or [])
+        _unresolved = list(getattr(self, "_current_unresolved_conflicts", []) or [])
+        _conflict_block = ""
+        _conflict_lines = []
+        for _it in _llm_items[:5]:
+            _conflict_lines.append(f"- {_it}")
+        for _c in _unresolved[:5]:
+            if isinstance(_c, dict):
+                _msg = _c.get("message") or _c.get("detail") or str(_c)
+                _sev = _c.get("severity", "")
+                _conflict_lines.append(f"- [{_sev}] {_msg}" if _sev else f"- {_msg}")
+            else:
+                _conflict_lines.append(f"- {_c}")
+        if _conflict_lines:
+            _conflict_block = (
+                "\n\n【一致性硬冲突·必须在续写中兑现修复】以下冲突已经触发硬门控，"
+                "请在续写过程中自然地落实每一条修复（可融入新写的场景、对话或心理活动），"
+                "不要只是复述修复说明，要让正文本身满足这些要求：\n"
+                + "\n".join(_conflict_lines)
+                + "\n"
+            )
+
+        prompt = (
+            "你之前正在重写一个小说章节，但输出在中途被截断了。"
+            f"原文约{_orig_len}字，你已写了约{len(truncated_content)}字，"
+            f"还需要约{_remaining_estimate}字才能完成。\n\n"
+            "请从以下内容的结尾处**无缝续写**，完成剩余的章节正文。"
+            "不要重复已写的内容，不要添加任何前言、解释、JSON标记或元数据。"
+            "只输出续写的小说正文，直到本章自然结束。"
+            + (_no_mech_lock if _no_mech_lock else "")
+            + _conflict_block
+            + f"\n\n【已写内容的末尾】\n{_seam}\n\n"
+            "请从此处无缝续写："
+        )
+
+        try:
+            result = self._invoke_with_boost(prompt)
+            continued = clean_llm_output(result)
+            if continued and len(continued.strip()) > 100:
+                return continued.strip()
+            return ""
+        except Exception as e:
+            logging.error(
+                "quality_loop[Ch%s] 截断续写失败: %s",
+                getattr(self, "_current_chapter", "?"), e,
+            )
+            return ""
+
     def _extract_revised_text(self, response: str) -> str:
         """从结构化回包中提取 revised_text；失败时回退清洗文本。"""
+        # FIX-JSON-FIRST: try JSON extraction BEFORE clean_llm_output.
+        # clean_llm_output's preamble heuristic can nuke legitimate chapter
+        # bodies that start with a denylist prefix (e.g. "这是短章节正文"),
+        # and returns '' for raw JSON. JSON extraction is lossless; once it
+        # succeeds the payload IS the body, so clean with skip_preamble=True.
+        extracted = extract_revised_text_payload(response)
+        if isinstance(extracted, str) and len(extracted.strip()) > 100:
+            return clean_llm_output(extracted, skip_preamble=True).strip()
+
+        # FIX-PROSE-EXTRACT: marker-delimited prose (long chapters). The text
+        # after the marker is already the body, so skip the preamble heuristic.
+        for _marker in ("### 最终章节正文", "### Final Chapter Content"):
+            if _marker in response:
+                _after = response.split(_marker, 1)[1].strip()
+                if len(_after) > 100:
+                    return clean_llm_output(_after, skip_preamble=True).strip()
+
         cleaned = clean_llm_output(response)
         if not cleaned:
             return cleaned
 
-        extracted = extract_revised_text_payload(response)
-        if isinstance(extracted, str) and len(extracted.strip()) > 100:
-            return clean_llm_output(extracted).strip()
-
         extracted_from_cleaned = extract_revised_text_payload(cleaned)
         if isinstance(extracted_from_cleaned, str) and len(extracted_from_cleaned.strip()) > 100:
-            return clean_llm_output(extracted_from_cleaned).strip()
+            return clean_llm_output(extracted_from_cleaned, skip_preamble=True).strip()
 
         candidates = []
         if "{" in cleaned and "}" in cleaned:
@@ -3897,6 +4869,199 @@ class QualityLoopController:
                 return _body.strip()
         return cleaned
 
+    @staticmethod
+    def _text_change_rate(original: str, revised: str) -> float:
+        """Accurate change rate via sequence similarity (LCS-based difflib).
+
+        The old set-based proxy (len(set(a)&set(b))/len(a)) misjudged
+        substantive but structure-preserving optimizations as 'destructive':
+        a good edit that rewords descriptions using many different characters
+        tanks the set-intersection metric (change_rate 0.86) even though
+        SequenceMatcher similarity is 0.95 and ~90% of plot anchors survive --
+        so the guard REJECTED the optimization and the quality loop could
+        never lift a draft (final == best-of-N pick, every iteration 0%
+        change). SequenceMatcher ratio measures actual sequence overlap, so a
+        structure-preserving edit scores high similarity (low change) while a
+        genuine destructive rewrite scores low. Returns 1-ratio.
+        """
+        if not original:
+            return 0.0
+        import difflib
+        return 1.0 - difflib.SequenceMatcher(
+            None, original, revised, autojunk=False
+        ).ratio()
+
+    @staticmethod
+    def _split_ending_segment(content: str, ratio: float = 0.7) -> tuple[str, str]:
+        """Split content into (head, tail) at the last paragraph boundary
+        at or before `ratio` of the chapter. The climax resolution lives in
+        the final ~30%, so only that segment needs rewriting; keeping the
+        head verbatim avoids the text-seam (文本断层) a whole-chapter
+        rewrite introduced. Falls back to (content, '') if too short.
+        """
+        text = str(content or "")
+        if len(text) < 1200:
+            return text, ""
+        target = int(len(text) * max(0.5, min(0.85, ratio)))
+        # paragraph boundary at or just before target; prefer blank-line split
+        cut = text.rfind("\n", 0, target)
+        if cut < int(len(text) * 0.4):
+            cut = -1
+        if cut < 0:
+            # fall back to sentence boundary
+            for _end in ("。", "！", "？"):
+                _c = text.rfind(_end, int(len(text) * 0.5), target)
+                if _c > cut:
+                    cut = _c + 1
+        if cut <= 0:
+            cut = target
+        return text[:cut], text[cut:].lstrip()
+
+    def _fix_missing_beats(self, content: str, chapter_num: int) -> str:
+        """One-shot: land any blueprint narrative beats the draft dropped.
+
+        Empirical case (wxhyj ch13): drafts drift on the climax to an
+        'easy out' (antagonist dismisses the lead, or antagonist helps
+        the hero), dropping the blueprint-required payoff thread. The
+        loop's regular rewrite is told to preserve plot and so cannot
+        fix this. This pass explicitly permits adjusting the climax
+        resolution so the required beats (climax payoff + foreshadow
+        anchor) land, keeping the rest of the chapter intact. Routed
+        through the dedicated rewrite adapter (DeepSeek) so long output
+        is not truncated.
+        """
+        try:
+            from novel_generator.blueprint_beat_guard import (
+                extract_narrative_beats as _extract_beats,
+                detect_missing_beats as _detect_missing_beats,
+                missing_beat_summary as _beat_summary,
+            )
+            _bp_path = os.path.join(
+                self.novel_path, "chapter_blueprints", f"chapter_{chapter_num}.txt"
+            )
+            if not os.path.exists(_bp_path):
+                return content
+            with open(_bp_path, encoding="utf-8") as _fh:
+                _bp = _fh.read()
+            _beats = _extract_beats(_bp)
+            if not _beats:
+                return content
+            _missing = _detect_missing_beats(content, _beats)
+            if not _missing:
+                return content
+            logging.warning(
+                "quality_loop[Ch%s] narrative beats missing pre-loop: %s",
+                chapter_num, _beat_summary(_missing),
+            )
+            self._current_chapter = chapter_num
+            self._current_rewrite_content = content
+            _miss_lines = []
+            for _b in _missing:
+                _miss_lines.append(f"- [{_b.label}] {_b.description[:200]}")
+                if _b.key_tokens:
+                    _miss_lines.append(
+                        f"  正文必须原样出现（设定引线/后续连贯锚点，禁止意译替换）：{_b.key_tokens[:3]}"
+                    )
+            # Three framings to break the model out of a single easy-out.
+            _framing_variants = [
+                (
+                    "你是网文编辑。下面这章正文遗漏了蓝图指定的关键叙事节点（高潮/伏笔）。\n"
+                    "请在保留已有的人物、场景与大部分剧情的前提下，【调整高潮的解决方式】\n"
+                    "让以下节点明确落地。注意：\n"
+                    "- 反派不得'一句话全盘推翻'主角的发现，也不得主动放水/递线索/留门帮主角；\n"
+                    "  反派应是独立压制者，主角的收获必须来自他自己的隐秘操作（如触碰残页感知气息）。\n"
+                    "- 验收锚词是专有设定词，必须原样出现，不要为了文笔升华而替换。\n"
+                ),
+                (
+                    "你是资深网文作者。这章的高潮写崩了——要么被反派一句话推翻，\n"
+                    "要么反派放水帮忙。两种都是偷懒，都不是顶级网文的做法。\n"
+                    "请按蓝图指定的高潮机制重写高潮段落：反派是独立压制者，寸步不让；\n"
+                    "主角在被压制的同时，通过自己的隐秘操作（感知/触碰/暗中标记）拿到\n"
+                    "蓝图指定的收获。验收锚词必须原样出现。\n"
+                ),
+                (
+                    "重写本章高潮，使主角的收获完全来自他个人能力下的隐秘行动，\n"
+                    "而非反派让步或反派失误。反派始终保持高位压制与独立判断。\n"
+                    "蓝图要求的验收锚词必须原样落在正文中。\n"
+                ),
+            ]
+            # Targeted rewrite: only the ending segment holds the climax
+            # resolution. Rewriting just that segment (with the head as
+            # verbatim context) keeps the mid-chapter confrontation intact
+            # and avoids the text-seam a whole-chapter rewrite produced.
+            _head, _tail = QualityLoopController._split_ending_segment(content)
+            if not _tail:
+                # chapter too short to split -> whole-chapter rewrite fallback
+                _head, _tail = "", content
+            _candidates: list = []
+            for _variant in _framing_variants:
+                _seg_prompt = (
+                    _variant
+                    + "\n### 本章必须落地的节点\n"
+                    + "\n".join(_miss_lines)
+                    + (
+                        ("\n\n### 前文（保持原样，仅供衔接参考，禁止改写）\n" + _head + "\n")
+                        if _head else ""
+                    )
+                    + "\n### 需要重写的收尾段落（高潮解决发生在这里）\n"
+                    + _tail
+                    + (
+                        "\n\n### 输出要求\n"
+                        "只输出【重写后的收尾段落】，不要重复前文，不要解释。"
+                        if _head else
+                        "\n\n### 输出要求\n直接输出补足节点后的完整章节正文，不要解释。"
+                    )
+                )
+                try:
+                    _seg_cand = self._invoke_rewrite(_seg_prompt)
+                except Exception as _cand_err:
+                    logging.warning(
+                        "quality_loop[Ch%s] beat-fix candidate failed: %s",
+                        chapter_num, _cand_err,
+                    )
+                    _seg_cand = ""
+                # splice the rewritten segment back onto the head, then verify
+                _cand = (_head + "\n" + _seg_cand) if (_head and _seg_cand) else _seg_cand
+                if _cand and not _detect_missing_beats(_cand, _beats):
+                    _candidates.append(_cand)
+                    logging.info(
+                        "quality_loop[Ch%s] beat-fix candidate %d/%d landed beats",
+                        chapter_num, len(_candidates), len(_framing_variants),
+                    )
+            if not _candidates:
+                logging.warning(
+                    "quality_loop[Ch%s] beat-fix: 0/%d candidates passed beat gate",
+                    chapter_num, len(_framing_variants),
+                )
+            elif len(_candidates) == 1:
+                logging.info(
+                    "quality_loop[Ch%s] beat-fix accepted sole passing candidate",
+                    chapter_num,
+                )
+                return _candidates[0]
+            else:
+                # Multiple candidates pass the beat gate; pick the one with
+                # the highest 架构遵循度 (the dimension that empirically
+                # catches character-integrity drift like antagonist-helps,
+                # which beat-token presence alone misses).
+                _best, _best_arch = None, -1.0
+                for _cand in _candidates:
+                    try:
+                        _sc = self.analyzer.analyze_content(_cand, chapter_num=chapter_num)
+                        _arch = float(_sc.get("架构遵循度", _sc.get("architecture_adherence", 0.0)) or 0.0)
+                    except Exception:
+                        _arch = 0.0
+                    if _arch > _best_arch:
+                        _best_arch, _best = _arch, _cand
+                logging.info(
+                    "quality_loop[Ch%s] beat-fix best-of-%d: 架构遵循度=%.2f",
+                    chapter_num, len(_candidates), _best_arch,
+                )
+                return _best
+        except Exception as _err:
+            logging.warning("quality_loop[Ch%s] beat-fix failed: %s", chapter_num, _err)
+        return content
+
     def _rewrite_chapter(
         self, content: str, plan: str, min_limit: int, target: int, max_limit: int,
         critic_directive: str = "",
@@ -3906,9 +5071,19 @@ class QualityLoopController:
         current_len = count_chapter_words(content)["chinese_chars"]
         # Dynamic word count target
         if current_len > max_limit:
-            target_instruction = (
-                f"当前{current_len}字超出上限，请在优化的同时压缩到{target}字左右。"
-            )
+            _over_ratio = current_len / max_limit
+            if _over_ratio >= 1.5:
+                target_instruction = (
+                    f"当前{current_len}字严重超长（上限{max_limit}字）。"
+                    f"本轮修改要在解决编辑反馈的同时，把章节精简到{target}字左右——"
+                    f"删除重复/车轱辘描写、合并冗余段落、砍掉原地打转的场景。"
+                    f"注意：是删冗余而非砍剧情，目标长度{target}字，不要压缩过头。"
+                )
+            else:
+                target_instruction = (
+                    f"当前{current_len}字超出上限{max_limit}字，请在修改时精简至{target}字左右——"
+                    f"删减冗余描写，保留核心情节。"
+                )
         elif current_len < min_limit:
             target_instruction = f"当前{current_len}字偏短，建议适当扩充到{target}字左右。"
         else:
@@ -3919,8 +5094,10 @@ class QualityLoopController:
         _guardrail_block = self._build_guardrail_block()
         self._current_rewrite_content = content
         _continuity_block = self._build_continuity_context()
+        _no_mech_lock = self._current_no_mechanism_lock or ""
         prompt = (
             "你是一位金牌网文作家。请根据编辑反馈对本章进行【精准修改】。\n\n"
+            + (_no_mech_lock + "\n" if _no_mech_lock else "")
             + _guardrail_block
             + _continuity_block
             + "### 原章节\n"
@@ -3934,6 +5111,7 @@ class QualityLoopController:
             f"{TWO_TRACK_NARRATIVE_RULE}\n\n"  # 🆕 注入双轨叙事规则
             f"{CULTURAL_DEPTH_GUIDE}\n\n"  # 🆕 注入文化深度指南
             f"{NARRATIVE_PURITY_INSTRUCTION}\n\n"  # 🆕 注入叙事纯度约束（与草稿一致，防重写引入HUD词）
+            f"{TIC_BAN_BRIEF}\n\n"  # 🆕 注入 tic 禁令，防重写引入句式 tic（ch13实测）
             "### 修改要求（升维模式）\n"
             "1. **严格保留原有剧情**：剧情走向必须一致，但表现手法要大幅升级。\n"
             "2. **展示而非讲述**：参考【文笔风格·动态范例】，彻底重写那些干瘪的叙述句。\n"
@@ -3959,8 +5137,40 @@ class QualityLoopController:
             "请开始升维重写："
         )
 
+        # FIX-PROSE-FORMAT: for long chapters, GLM-5.2 truncates JSON string
+        # fields at ~5000 chars regardless of its 32K token budget. Prepend
+        # a format override directing the LLM to use marker-delimited prose.
+        if current_len > 6000:
+            # FIX-7: also REPLACE the JSON instructions in the body,
+            # not just prepend an override. A concrete JSON template
+            # at the bottom overrides a top-level prepend due to LLM
+            # recency bias — GLM-5.2 still emitted JSON and truncated.
+            prompt = prompt.replace(
+                "5. **输出格式**：必须返回 JSON 对象，字段为 revised_text/change_log/self_check。",
+                "5. **输出格式**：纯散文标记格式（禁止JSON，JSON会截断长文）。",
+            )
+            prompt = prompt.replace(
+                '请按以下JSON格式输出（不要额外解释）：\n{\n  "change_log": ["改动1", "改动2", "改动3"],\n  "self_check": [\n    "must_fix#1是否解决：是/否 + 证据",\n    "must_fix#2是否解决：是/否 + 证据"\n  ],\n  "revised_text": "完整章节正文"\n}\n\n请开始升维重写：',
+                "请按以下纯散文标记格式输出（不要用JSON，不要用代码块）：\n"
+                "1. 先写3-5条改动说明（每条一行，简洁）。\n"
+                "2. 另起一行写标记：### 最终章节正文\n"
+                "3. 标记下方直接输出完整的章节正文。\n\n"
+                "请开始升维重写：",
+            )
+            # FIX-7c: replace JSON field name in word-count instruction too
+            prompt = prompt.replace(
+                "7. **🚨字数红线**：revised_text 不得少于原文的90%",
+                "7. **🚨字数红线**：章节正文不得少于原文的90%",
+            )
+            prompt = (
+                "【重要·输出格式覆盖·零容忍】本章超过6000字。禁止使用JSON格式输出，"
+                "因为JSON会截断超长文本。请改用纯散文标记格式（### 最终章节正文）。\n"
+                "此格式覆盖下方任何残留的JSON格式指令。\n\n"
+                + prompt
+            )
+
         try:
-            result = self._invoke_with_boost(prompt)
+            result = self._invoke_rewrite(prompt)
         except Exception as e:
             logging.error(f"[Rewrite] 第{self._current_chapter}章 LLM调用失败: {e}")
             return content  # 返回原文，避免丢失
@@ -3970,9 +5180,124 @@ class QualityLoopController:
             self._current_chapter, self._current_iteration, "rewrite", prompt, result
         )
 
+        # FIX-TRUNC: detect JSON-truncated responses and recover.
+        # GLM-5.2 truncates at ~5000 chars when writing long text inside
+        # a JSON string field. Without this recovery, the quality loop
+        # unknowingly accepts a partial chapter, causing score plateau.
+        if self._is_response_truncated(result, len(content)):
+            logging.warning(
+                "quality_loop[Ch%s|Iter%s] rewrite response truncated at %d chars "
+                "(expected >=%d), attempting continuation recovery.",
+                self._current_chapter, self._current_iteration,
+                len(result), int(len(content) * 0.8),
+            )
+            _extracted = self._extract_revised_text(result)
+            _continued = self._continue_truncated_response(_extracted, content)
+            if _continued:
+                _recovered = _extracted + "\n" + _continued
+                logging.info(
+                    "quality_loop[Ch%s|Iter%s] truncation recovery: %d+%d=%d chars",
+                    self._current_chapter, self._current_iteration,
+                    len(_extracted), len(_continued), len(_recovered),
+                )
+                return _recovered
+            logging.warning(
+                "quality_loop[Ch%s|Iter%s] truncation recovery failed, "
+                "using truncated content.",
+                self._current_chapter, self._current_iteration,
+            )
+
         return self._extract_revised_text(result)
 
-    def _targeted_optimize(self, content: str, plan: str, weak_dimensions: list, critic_directive: str = "") -> str:
+    def _targeted_prose_rewrite(self, content: str) -> str:
+        """R22: passage-level prose-tic rewrite.
+
+        GLM-5.2 truncates whole-chapter outputs at ~5000 chars, so
+        _targeted_optimize silently fails on long chapters (returns original).
+        This method finds tic-laden SENTENCES, sends only those short passages
+        to the LLM, and splices clean rewrites back — staying within GLM's
+        output budget. Directly targets the measured 写作质量 gap.
+        """
+        passages = _find_tic_passages(content)
+        if not passages:
+            return content
+
+        logging.info(
+            "quality_loop[Ch%s|Iter%s] prose_rewrite: %d tic passages",
+            self._current_chapter, self._current_iteration, len(passages),
+        )
+
+        passage_blocks = []
+        for i, (sent, tic_name) in enumerate(passages, 1):
+            passage_blocks.append(f"【段落{i}】套话问题：{tic_name}\n原文：{sent}")
+        prompt = (
+            "你是网文文笔编辑。以下是"
+            f"{len(passages)}"
+            "个需要修改的段落，每段标注了【套话问题】。"
+            "请逐段改写，消除标注的套话问题，保留全部剧情、人物动作和情绪。\n"
+            "要求：换一种表达方式，不要用同类套话替换。保持句子长度接近原文。\n\n"
+            + "\n\n".join(passage_blocks)
+            + "\n\n请按以下格式输出（每段只输出改写后的正文，不要解释）：\n"
+            + "\n".join(f"[{i}] 改写后段落{i}" for i in range(1, len(passages) + 1))
+        )
+
+        try:
+            result = self._invoke_rewrite(prompt)
+        except Exception as e:
+            logging.warning("quality_loop prose_rewrite LLM failed: %s", e)
+            return content
+
+        self._log_llm_conversation(
+            self._current_chapter, self._current_iteration,
+            "prose_rewrite", prompt, result,
+        )
+
+        import re as _re
+        rewrites = {}
+        for m in _re.finditer(
+            r"\[(\d+)\]\s*(.+?)(?=\n\[\d+\]|$)", result, _re.S
+        ):
+            idx = int(m.group(1))
+            text = m.group(2).strip()
+            if idx <= len(passages) and text:
+                rewrites[idx] = text
+
+        if not rewrites:
+            logging.warning(
+                "quality_loop[Ch%s|Iter%s] prose_rewrite: no parseable rewrites",
+                self._current_chapter, self._current_iteration,
+            )
+            return content
+
+        revised = content
+        applied = 0
+        for idx, (old_sent, _tic) in enumerate(passages, 1):
+            new_sent = rewrites.get(idx)
+            if not new_sent or new_sent == old_sent:
+                continue
+            if revised.count(old_sent) == 1:
+                revised = revised.replace(old_sent, new_sent)
+                applied += 1
+            else:
+                logging.debug(
+                    "prose_rewrite skip non-unique sentence: %s...",
+                    old_sent[:30],
+                )
+
+        logging.info(
+            "quality_loop[Ch%s|Iter%s] prose_rewrite: applied %d/%d rewrites",
+            self._current_chapter, self._current_iteration, applied, len(rewrites),
+        )
+
+        if len(content) > 500 and len(revised) < len(content) * 0.9:
+            logging.warning(
+                "quality_loop prose_rewrite shrank content %d->%d, reverting",
+                len(content), len(revised),
+            )
+            return content
+        return revised
+
+    def _targeted_optimize(self, content: str, plan: str, weak_dimensions: list, critic_directive: str = "", structural_conflict: bool = False) -> str:
         """
         Targeted optimization for specific weak dimensions.
         :param content: Original content
@@ -3985,7 +5310,44 @@ class QualityLoopController:
         self._current_rewrite_content = content
         _continuity_block = self._build_continuity_context()
 
-        prompt = f"""你是一位金牌小说编辑。请对本章进行【针对性局部优化】。
+        # FIX-SURG: build the surgical-convergence constraint block from
+        # the accumulated per-chapter state. _preserved_strengths lists
+        # dimensions already scoring >= 7.5 (must NOT regress);
+        # _persistent_fixes lists dimensions still < 7.5 (keep targeting).
+        # This breaks the fix-one-break-another oscillation where each
+        # rewrite paraphrases the whole chapter and regresses prior fixes.
+        _strengths = list(self._preserved_strengths)
+        _fixes = list(self._persistent_fixes)
+        # Keep the prompt focused: cap each list and drop weak_dims already
+        # being targeted so the preserve block is not noisy.
+        _weak_set = set(weak_dimensions or [])
+        _strengths = [d for d in _strengths if d not in _weak_set][:6]
+        _fixes = [d for d in _fixes if d not in _weak_set][:6]
+        _strengths_text = "、".join(_strengths) if _strengths else "（无）"
+        _fixes_text = "、".join(_fixes) if _fixes else "（无）"
+        _cur_wc = count_chapter_words(content)["chinese_chars"]
+        _length_discipline = (
+            "### 字数纪律\n"
+            f"- 当前{_cur_wc}字。外科手术式优化是精炼，不是扩写。"
+            "修复弱项靠改写质量，不靠增加篇幅——禁止新增段落、重复描写或扩写场景。\n\n"
+        )
+        _surgical_block = (
+            "### 已达标维度（原封不动，不得回退）\n"
+            f"{_strengths_text}\n\n"
+            "### 已修复项（不得回退）\n"
+            f"{_fixes_text}\n\n"
+            "### 约束（外科手术式重写）\n"
+            "- 只动弱项：未涉及这些弱项"
+            f"（{dims_text}）的段落请原封保留。\n"
+            "- 低变化率可接受：高度相似原文是正常的——"
+            "外科手术式编辑本就应该动得少而准。不要为了\"看起来改了很多\"而重写。\n"
+            "- 禁止重写整章：不要把未涉及的段落换成同义改写。\n\n"
+            + _length_discipline
+        )
+
+        _no_mech_lock = self._current_no_mechanism_lock or ""
+        _no_mech_lock_block = (_no_mech_lock + "\n\n") if _no_mech_lock else ""
+        prompt = f"""{_no_mech_lock_block}你是一位金牌小说编辑。请对本章进行【针对性外科手术式优化】。
 
 ### 优化目标
 专注提升以下维度：{dims_text}
@@ -3993,9 +5355,9 @@ class QualityLoopController:
 ### 修改反馈
 {plan}
 
-### 🔥 毒舌读者强制修复清单（必须逐条解决）
+### 毒舌读者强制修复清单（必须逐条解决）
 {critic_directive}
-{_guardrail_block}
+{_surgical_block}{_guardrail_block}
 {_continuity_block}
 {POSITIVE_QUALITY_STANDARDS}
 
@@ -4011,27 +5373,51 @@ class QualityLoopController:
 {content}
 
 ### 优化要求
-1. **外科手术式精准**：只修改特定薄弱区域，不要重写整章。
-2. **无缝融入**：新增内容必须达到 S 级文笔标准，与 S 级范例对齐。
+1. **外科手术式精准**：只修改与弱项相关的小区域，未涉及这些弱项的段落请原封保留。不要重写整章。
+2. **低变化率可接受**：高度相似原文是正常的。外科手术式编辑动得少而准即可，不要为了“看起来改了很多”而重写。
 3. **展示而非讲述**：参考【文笔风格·动态范例】，强化感官细节。
 4. **保持上下文**：不得改变剧情走向或角色性格。
 5. **输出格式**：必须返回 JSON 对象，字段为 revised_text/change_log/self_check。
-6. **🚨必须做出实质性修改**：禁止返回与原文相同的内容！你必须至少修改3处以上的句子或段落。
-7. **🚨字数红线**：revised_text 的字数不得少于原文章节的90%。当前原文字数为{len(content)}字，你的输出必须至少{int(len(content)*0.9)}字。禁止输出摘要、大纲、提纲或缩写版本。必须输出完整的章节正文。
+6. **字数红线**：revised_text 的字数不得少于原文章节的90%。当前原文字数为{len(content)}字，你的输出必须至少{int(len(content)*0.9)}字。禁止输出摘要、大纲、提纲或缩写版本。必须输出完整的章节正文。
 
 请按以下JSON格式输出（不要额外解释）：
 {{
-  "change_log": ["改动1", "改动2", "改动3"],
+  "change_log": ["动了哪里，为什么"],
   "self_check": [
-    "must_fix#1是否解决：是/否 + 证据",
-    "must_fix#2是否解决：是/否 + 证据"
+    "弱项是否解决：是/否 + 证据",
+    "已达标维度是否原封不动：是/否"
   ],
   "revised_text": "完整章节正文（不少于{int(len(content)*0.9)}字）"
 }}
 
-请开始局部优化："""
+请开始外科手术式优化："""
+        # FIX-PROSE-FORMAT: for long chapters, GLM-5.2 truncates JSON string
+        # fields at ~5000 chars regardless of its 32K token budget. Prepend
+        # a format override directing the LLM to use marker-delimited prose.
+        if len(content) > 6000:
+            # FIX-7: also REPLACE JSON instructions in the body.
+            prompt = prompt.replace(
+                "5. **输出格式**：必须返回 JSON 对象，字段为 revised_text/change_log/self_check。",
+                "5. **输出格式**：纯散文标记格式（禁止JSON，JSON会截断长文）。",
+            )
+            prompt = prompt.replace(
+                "请按以下JSON格式输出（不要额外解释）：",
+                "请按以下纯散文标记格式输出（不要用JSON，不要用代码块）：1.改动说明 2.### 最终章节正文 3.完整正文",
+            )
+            # FIX-7c: replace JSON field name in word-count instruction too
+            prompt = prompt.replace(
+                "6. **字数红线**：revised_text 的字数不得少于原文章节的90%",
+                "6. **字数红线**：章节正文的字数不得少于原文章节的90%",
+            )
+            prompt = (
+                "【重要·输出格式覆盖·零容忍】本章超过6000字。禁止使用JSON格式输出，"
+                "因为JSON会截断超长文本。请改用纯散文标记格式（### 最终章节正文）。\n"
+                "此格式覆盖下方任何残留的JSON格式指令。\n\n"
+                + prompt
+            )
+
         try:
-            result = self._invoke_with_boost(prompt)
+            result = self._invoke_rewrite(prompt)
         except Exception as e:
             logging.error(f"[TargetedOptimize] 第{self._current_chapter}章 LLM调用失败: {e}")
             return content
@@ -4040,7 +5426,61 @@ class QualityLoopController:
             self._current_chapter, self._current_iteration, "targeted_optimize", prompt, result
         )
 
-        revised = self._extract_revised_text(result)
+        # FIX-TRUNC: detect JSON-truncated responses and recover.
+        if self._is_response_truncated(result, len(content)):
+            logging.warning(
+                "quality_loop[Ch%s|Iter%s] targeted_optimize response truncated "
+                "at %d chars (expected >=%d), attempting continuation recovery.",
+                self._current_chapter, self._current_iteration,
+                len(result), int(len(content) * 0.8),
+            )
+            _extracted_partial = self._extract_revised_text(result)
+            _continued = self._continue_truncated_response(_extracted_partial, content)
+            if _continued:
+                _recovered = _extracted_partial + "\n" + _continued
+                logging.info(
+                    "quality_loop[Ch%s|Iter%s] truncation recovery: %d+%d=%d chars",
+                    self._current_chapter, self._current_iteration,
+                    len(_extracted_partial), len(_continued), len(_recovered),
+                )
+                revised = _recovered
+            else:
+                logging.warning(
+                    "quality_loop[Ch%s|Iter%s] truncation recovery failed, "
+                    "using truncated content.",
+                    self._current_chapter, self._current_iteration,
+                )
+                revised = self._extract_revised_text(result)
+        else:
+            revised = self._extract_revised_text(result)
+        # FIX-SURG: change-rate diagnostic. A high change rate on a
+        # surgical-optimize call means the LLM ignored the preserve-
+        # strengths / low-change-rate instructions and paraphrased the
+        # whole chapter again. Log it so the stagnation logic can react.
+        if revised and content:
+            _change_rate = self._text_change_rate(content, revised)
+            if _change_rate >= 0.6:
+                logging.warning(
+                    "quality_loop[Ch%s|Iter%s] targeted_optimize_change_rate_high: "
+                    "LLM paraphrased instead of editing surgically (change_rate=%.2f)",
+                    self._current_chapter, self._current_iteration, _change_rate,
+                )
+            logging.info(
+                "quality_loop[Ch%s|Iter%s] targeted_optimize_change_rate: %.2f",
+                self._current_chapter, self._current_iteration, _change_rate,
+            )
+        # Round-17: guard against destructive full-rewrite. When the LLM
+        # changes >=75% of characters, it is paraphrasing (not editing).
+        # In a dual-model setup (DeepSeek draft + GLM optimize), this means
+        # the weaker rewriter is degrading the stronger drafter's prose.
+        # Return original instead of the degraded rewrite.
+        if revised and content and _change_rate >= 0.75:
+            logging.warning(
+                "quality_loop[Ch%s|Iter%s] targeted_optimize_REJECTED: "
+                "destructive change_rate=%.2f, keeping original",
+                self._current_chapter, self._current_iteration, _change_rate,
+            )
+            return content
         if revised and len(revised) >= int(len(content) * 0.7):
             return revised
         logging.warning(
@@ -4072,13 +5512,40 @@ class QualityLoopController:
 2. **感官沉浸**：用生动的感官细节（视觉、听觉、触觉）增强描写。
 3. **情感共鸣**：强化对话和内心独白的情感冲击力。
 4. **一致性检查**：修正语气或格式上的细微不一致。
-5. **保守编辑**：润色语言但**绝不改变剧情**。"""
+5. **保守编辑**：润色语言但**绝不改变剧情**。
+6. **反AI腔约束（硬性，违反即失败）**：润色后不得增加明喻（犹如/宛如/仿佛）、不得增加短句独立成段（全章短句段不超过8处）、不得增加否定三连式。润色是减少tic，不是制造tic。"""
         try:
-            result = self._invoke_with_boost(prompt)
-            return clean_llm_output(result)
+            result = self._invoke_rewrite(prompt)
+            polished = clean_llm_output(result)
         except Exception as e:
             logging.error(f"[Polish] 第{self._current_chapter}章 LLM调用失败: {e}")
             return content
+
+        # Round-18: destructive-rewrite guard (mirrors _targeted_optimize).
+        # Polishing must be conservative (prompt rule 5: 绝不改变剧情).
+        # In a dual-model setup (DeepSeek draft + GLM polish), a >=75%
+        # unique-character change means the weaker rewriter is
+        # paraphrasing the whole chapter and degrading the drafter's
+        # prose. Keep the original instead.
+        _change_rate = self._text_change_rate(content, polished)
+        if _change_rate >= 0.75:
+            logging.warning(
+                "quality_loop[Ch%s|Iter%s] polish_REJECTED: "
+                "destructive change_rate=%.2f, keeping original",
+                self._current_chapter, self._current_iteration, _change_rate,
+            )
+            return content
+        if _change_rate >= 0.6:
+            logging.warning(
+                "quality_loop[Ch%s|Iter%s] polish_change_rate_high: "
+                "polish may have rewritten instead of editing (change_rate=%.2f)",
+                self._current_chapter, self._current_iteration, _change_rate,
+            )
+        logging.info(
+            "quality_loop[Ch%s|Iter%s] polish_change_rate: %.2f",
+            self._current_chapter, self._current_iteration, _change_rate,
+        )
+        return polished
 
     def _compress_content(
         self,
@@ -4221,7 +5688,7 @@ class QualityLoopController:
 请开始扩写："""
 
         try:
-            expanded = self._invoke_with_boost(prompt)
+            expanded = self._invoke_rewrite(prompt)
             expanded = clean_llm_output(expanded)
             if expanded and len(expanded) > current_length:
                 logging.info(

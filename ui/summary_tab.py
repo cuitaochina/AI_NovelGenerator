@@ -7,7 +7,7 @@ from utils import read_file, save_string_to_txt, clear_file_content
 from ui.context_menu import TextWidgetContextMenu
 
 def build_summary_tab(self):
-    self.summary_tab = self.tabview.add("Global Summary")
+    self.summary_tab = self.tabview.add("全局摘要")
     self.summary_tab.rowconfigure(0, weight=0)
     self.summary_tab.rowconfigure(1, weight=1)
     self.summary_tab.columnconfigure(0, weight=1)
@@ -39,11 +39,19 @@ def load_global_summary(self):
     if not filepath:
         messagebox.showwarning("警告", "请先设置保存文件路径")
         return
-    filename = os.path.join(filepath, "global_summary.txt")
+    candidates = ["global_summary.txt", "Global_Summary.txt", "总摘要.txt"]
+    filename = None
+    for name in candidates:
+        path = os.path.join(filepath, name)
+        if os.path.exists(path):
+            filename = path
+            break
+    if filename is None:
+        filename = os.path.join(filepath, "global_summary.txt")
     content = read_file(filename)
     self.summary_text.delete("0.0", "end")
     self.summary_text.insert("0.0", content)
-    self.log("已加载 global_summary.txt 到编辑区。")
+    self.log(f"已加载总摘要文件：{os.path.basename(filename)} 到编辑区。")
 
 def save_global_summary(self):
     filepath = self.filepath_var.get().strip()

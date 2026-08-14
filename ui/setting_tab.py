@@ -3,11 +3,11 @@
 import os
 import customtkinter as ctk
 from tkinter import messagebox
-from utils import read_file, save_string_to_txt, clear_file_content
+from utils import read_file, save_string_to_txt, clear_file_content, resolve_architecture_file
 from ui.context_menu import TextWidgetContextMenu
 
 def build_setting_tab(self):
-    self.setting_tab = self.tabview.add("Novel Architecture")
+    self.setting_tab = self.tabview.add("小说设定")
     self.setting_tab.rowconfigure(0, weight=0)
     self.setting_tab.rowconfigure(1, weight=1)
     self.setting_tab.columnconfigure(0, weight=1)
@@ -38,11 +38,11 @@ def load_novel_architecture(self):
     if not filepath:
         messagebox.showwarning("警告", "请先设置保存文件路径")
         return
-    filename = os.path.join(filepath, "Novel_architecture.txt")
+    filename = resolve_architecture_file(filepath, prefer_active=False)
     content = read_file(filename)
     self.setting_text.delete("0.0", "end")
     self.setting_text.insert("0.0", content)
-    self.log("已加载 Novel_architecture.txt 内容到编辑区。")
+    self.log(f"已加载架构文件：{os.path.basename(filename)} 到编辑区。")
 
 def save_novel_architecture(self):
     filepath = self.filepath_var.get().strip()
@@ -50,7 +50,7 @@ def save_novel_architecture(self):
         messagebox.showwarning("警告", "请先设置保存文件路径。")
         return
     content = self.setting_text.get("0.0", "end").strip()
-    filename = os.path.join(filepath, "Novel_architecture.txt")
+    filename = resolve_architecture_file(filepath, prefer_active=False)
     clear_file_content(filename)
     save_string_to_txt(content, filename)
-    self.log("已保存对 Novel_architecture.txt 的修改。")
+    self.log(f"已保存对 {os.path.basename(filename)} 的修改。")
